@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Pre-commit guard for the celstnblacc/icm fork.
+#
+# The global ~/.githooks/pre-commit delegates here when this file is present, in
+# place of its auto-detected `cargo test` (which on icm compiles the embeddings
+# model deps and is far too heavy for a commit hook). We instead guard the one
+# regression that matters downstream: that BOTH the default build and the
+# air-gapped keyword-only build still compile. The keyword-only build
+# (--no-default-features --features tui) is what token-diet's `--local` installer
+# uses; upstream icm-v0.10.50 left it broken (E0277/E0599), which is why this fork
+# carries the NoEmbedder shim.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST="$ROOT/crates/icm-cli/Cargo.toml"
+
+echo "[icm hook] default build (with embeddings)..."
+cargo build --quiet --manifest-path "$MANIFEST"
+
+echo "[icm hook] keyword-only build (--no-default-features --features tui)..."
+cargo build --quiet --no-default-features --features tui --manifest-path "$MANIFEST"
+
+echo "[icm hook] both builds compile."

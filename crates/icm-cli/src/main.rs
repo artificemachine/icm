@@ -1054,8 +1054,30 @@ fn init_embedder(model: &str) -> Option<icm_core::FastEmbedder> {
     Some(icm_core::FastEmbedder::with_model(model))
 }
 
+// Without the `embeddings` feature there is no real Embedder impl, yet many command
+// handlers still build `Option<&dyn Embedder>` from `embedder`. Upstream icm-v0.10.50
+// cfg-gated only some of those sites, so `--no-default-features` failed to compile
+// (E0277 / E0599). A zero-cost no-op shim makes `embedder: Option<NoEmbedder>` so every
+// cast and `.dimensions()` call compiles unchanged. It is never instantiated at runtime:
+// `init_embedder` returns `None` whenever embeddings are disabled.
 #[cfg(not(feature = "embeddings"))]
-fn init_embedder(_model: &str) -> Option<()> {
+struct NoEmbedder;
+
+#[cfg(not(feature = "embeddings"))]
+impl icm_core::Embedder for NoEmbedder {
+    fn embed(&self, _text: &str) -> icm_core::IcmResult<Vec<f32>> {
+        unreachable!("embeddings feature disabled — NoEmbedder is never instantiated")
+    }
+    fn embed_batch(&self, _texts: &[&str]) -> icm_core::IcmResult<Vec<Vec<f32>>> {
+        unreachable!("embeddings feature disabled — NoEmbedder is never instantiated")
+    }
+    fn dimensions(&self) -> usize {
+        icm_core::DEFAULT_EMBEDDING_DIMS
+    }
+}
+
+#[cfg(not(feature = "embeddings"))]
+fn init_embedder(_model: &str) -> Option<NoEmbedder> {
     None
 }
 
