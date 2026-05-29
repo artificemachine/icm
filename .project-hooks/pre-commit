@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Pre-commit guard for the celstnblacc/icm fork.
+#
+# The global ~/.githooks/pre-commit delegates here when this file is present, in
+# place of its auto-detected `cargo test` (which on icm compiles the embeddings
+# model deps and is far too heavy for a commit hook). We instead guard the one
+# regression that matters downstream: that BOTH the default build and the
+# air-gapped lean build still compile. The lean build
+# (--no-default-features --features tui,backend-sqlite) is what token-diet's
+# `--local` installer uses. As of the v0.10.57 sync, upstream's Store enum
+# (issue #301) requires at least one backend-* feature explicitly — `tui`
+# alone leaves Store with zero variants, which fails to compile against a
+# `&Store` match (E0004). backend-sqlite must be requested alongside tui.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST="$ROOT/crates/icm-cli/Cargo.toml"
+
+echo "[icm hook] default build (with embeddings)..."
+cargo build --quiet --manifest-path "$MANIFEST"
+
+echo "[icm hook] lean build (--no-default-features --features tui,backend-sqlite)..."
+cargo build --quiet --no-default-features --features tui,backend-sqlite --manifest-path "$MANIFEST"
+
+echo "[icm hook] both builds compile."
