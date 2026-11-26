@@ -23,6 +23,10 @@ pub(crate) enum HitDetail {
     JsonHook { event: String, command: String },
     /// TOML: `<table>.<entry>` table was found.
     TomlTable { table: String },
+    /// TOML: an `[[<array>]]` array-of-tables entry was found — either an
+    /// MCP server (identified by its `name`, e.g. `[[mcp_servers]]`) or a
+    /// Vibe hook (identified by its hook `name`).
+    TomlArrayEntry { array: String, entry: String },
     /// YAML: a candidate `- name: icm` block was found.
     YamlBlock { start_line: usize, lines: usize },
     /// Markdown: `<!-- icm:start -->` block was found.
@@ -54,6 +58,12 @@ pub(crate) struct RemovalPlan {
     pub scan_dir_hits: Vec<LocationHit>,
     /// Reserved for the `icm serve` process detector (a later commit).
     pub processes: Vec<RunningProcess>,
+    /// Set when process detection isn't implemented on this platform
+    /// (Windows/BSD/other). An empty `processes` list is otherwise
+    /// indistinguishable from "confirmed nothing running" — audit finding:
+    /// without this flag, `--purge-data` silently skipped its one safeguard
+    /// against WAL corruption on those platforms, even without `-y`.
+    pub process_detection_unsupported: bool,
 }
 
 impl RemovalPlan {
@@ -107,6 +117,8 @@ fn scan_spec(spec: &LocationSpec) -> Result<Vec<LocationHit>> {
             hooks_field,
         } => scan_json(spec, servers_key.as_deref(), *has_hooks, *hooks_field),
         LocationKind::TomlMcp { table, entry } => scan_toml(spec, table, entry),
+        LocationKind::TomlMcpArray { array, name } => scan_toml_mcp_array(spec, array, name),
+        LocationKind::TomlHooksArray { array } => scan_toml_hooks_array(spec, array),
         LocationKind::YamlContinue => scan_yaml_continue(spec),
         LocationKind::MarkdownBlock => scan_markdown(spec),
         LocationKind::OwnedFile => Ok(vec![LocationHit {
@@ -129,58 +141,55 @@ fn scan_json(
     let value = crate::parse_json_config(&spec.path)?;
     let mut hits = Vec::new();
 
-    if let Some(key) = servers_key {
-        if let Some(servers) = lookup_dotted(&value, key) {
-            if servers.get("icm").is_some() {
-                hits.push(LocationHit {
-                    spec_label: spec.label,
-                    path: spec.path.clone(),
-                    detail: HitDetail::JsonServer {
-                        pointer: format!("/{}/icm", key.replace('.', "/")),
-                    },
-                });
-            }
-        }
+    if let Some(key) = servers_key
+        && let Some(servers) = lookup_dotted(&value, key)
+        && servers.get("icm").is_some()
+    {
+        hits.push(LocationHit {
+            spec_label: spec.label,
+            path: spec.path.clone(),
+            detail: HitDetail::JsonServer {
+                pointer: format!("/{}/icm", key.replace('.', "/")),
+            },
+        });
     }
 
-    if has_hooks {
-        if let Some(hooks_obj) = value.get("hooks").and_then(|h| h.as_object()) {
-            for (event, arr) in hooks_obj {
-                let Some(arr) = arr.as_array() else { continue };
-                for entry in arr {
-                    match hooks_field {
-                        HookCommandField::Command => {
-                            let Some(inner) = entry.get("hooks").and_then(|h| h.as_array()) else {
-                                continue;
-                            };
-                            for h in inner {
-                                if let Some(cmd) = h.get("command").and_then(|c| c.as_str()) {
-                                    if crate::cmd_matches_icm_pattern(cmd, "icm hook") {
-                                        hits.push(LocationHit {
-                                            spec_label: spec.label,
-                                            path: spec.path.clone(),
-                                            detail: HitDetail::JsonHook {
-                                                event: event.clone(),
-                                                command: cmd.to_string(),
-                                            },
-                                        });
-                                    }
-                                }
+    if has_hooks && let Some(hooks_obj) = value.get("hooks").and_then(|h| h.as_object()) {
+        for (event, arr) in hooks_obj {
+            let Some(arr) = arr.as_array() else { continue };
+            for entry in arr {
+                match hooks_field {
+                    HookCommandField::Command => {
+                        let Some(inner) = entry.get("hooks").and_then(|h| h.as_array()) else {
+                            continue;
+                        };
+                        for h in inner {
+                            if let Some(cmd) = h.get("command").and_then(|c| c.as_str())
+                                && crate::check_icm_hook_command(cmd).is_some()
+                            {
+                                hits.push(LocationHit {
+                                    spec_label: spec.label,
+                                    path: spec.path.clone(),
+                                    detail: HitDetail::JsonHook {
+                                        event: event.clone(),
+                                        command: cmd.to_string(),
+                                    },
+                                });
                             }
                         }
-                        HookCommandField::BashTopLevel => {
-                            if let Some(cmd) = entry.get("bash").and_then(|b| b.as_str()) {
-                                if crate::cmd_matches_icm_pattern(cmd, "icm hook") {
-                                    hits.push(LocationHit {
-                                        spec_label: spec.label,
-                                        path: spec.path.clone(),
-                                        detail: HitDetail::JsonHook {
-                                            event: event.clone(),
-                                            command: cmd.to_string(),
-                                        },
-                                    });
-                                }
-                            }
+                    }
+                    HookCommandField::BashTopLevel => {
+                        if let Some(cmd) = entry.get("bash").and_then(|b| b.as_str())
+                            && crate::check_icm_hook_command(cmd).is_some()
+                        {
+                            hits.push(LocationHit {
+                                spec_label: spec.label,
+                                path: spec.path.clone(),
+                                detail: HitDetail::JsonHook {
+                                    event: event.clone(),
+                                    command: cmd.to_string(),
+                                },
+                            });
                         }
                     }
                 }
@@ -202,17 +211,71 @@ fn lookup_dotted<'a>(value: &'a Value, dotted: &str) -> Option<&'a Value> {
 
 fn scan_toml(spec: &LocationSpec, table: &str, entry: &str) -> Result<Vec<LocationHit>> {
     let content = std::fs::read_to_string(&spec.path)?;
-    let parsed: toml::Value = content.parse()?;
+    let parsed: toml::Value = toml::from_str(&content)?;
     let mut hits = Vec::new();
-    if let Some(t) = parsed.get(table).and_then(|v| v.as_table()) {
-        if t.contains_key(entry) {
-            hits.push(LocationHit {
-                spec_label: spec.label,
-                path: spec.path.clone(),
-                detail: HitDetail::TomlTable {
-                    table: format!("[{table}.{entry}]"),
-                },
-            });
+    if let Some(t) = parsed.get(table).and_then(|v| v.as_table())
+        && t.contains_key(entry)
+    {
+        hits.push(LocationHit {
+            spec_label: spec.label,
+            path: spec.path.clone(),
+            detail: HitDetail::TomlTable {
+                table: format!("[{table}.{entry}]"),
+            },
+        });
+    }
+    Ok(hits)
+}
+
+/// Mistral Vibe MCP detection: an `[[<array>]]` entry whose `name` is
+/// `name` (canonically `[[mcp_servers]] name = "icm"`).
+fn scan_toml_mcp_array(spec: &LocationSpec, array: &str, name: &str) -> Result<Vec<LocationHit>> {
+    let content = std::fs::read_to_string(&spec.path)?;
+    let parsed: toml::Value = toml::from_str(&content)?;
+    let mut hits = Vec::new();
+    if let Some(entries) = parsed.get(array).and_then(|v| v.as_array()) {
+        for entry in entries {
+            if entry.get("name").and_then(|v| v.as_str()) == Some(name) {
+                hits.push(LocationHit {
+                    spec_label: spec.label,
+                    path: spec.path.clone(),
+                    detail: HitDetail::TomlArrayEntry {
+                        array: format!("[[{array}]]"),
+                        entry: name.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Mistral Vibe hook detection: `[[hooks]]` entries whose `command`
+/// invokes the icm binary. One hit per ICM entry.
+fn scan_toml_hooks_array(spec: &LocationSpec, array: &str) -> Result<Vec<LocationHit>> {
+    let content = std::fs::read_to_string(&spec.path)?;
+    let parsed: toml::Value = toml::from_str(&content)?;
+    let mut hits = Vec::new();
+    if let Some(entries) = parsed.get(array).and_then(|v| v.as_array()) {
+        for entry in entries {
+            let Some(cmd) = entry.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if crate::check_icm_hook_command(cmd).is_some() {
+                let hook_name = entry
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("unnamed")
+                    .to_string();
+                hits.push(LocationHit {
+                    spec_label: spec.label,
+                    path: spec.path.clone(),
+                    detail: HitDetail::TomlArrayEntry {
+                        array: format!("[[{array}]]"),
+                        entry: hook_name,
+                    },
+                });
+            }
         }
     }
     Ok(hits)
@@ -438,6 +501,41 @@ mod tests {
         }
     }
 
+    /// Audit regression: hook detection used to accept any command
+    /// CONTAINING the substring "icm hook" — a non-ICM wrapper script that
+    /// merely mentions it (in a comment, echo, or argument to an unrelated
+    /// tool) would be wrongly flagged and stripped by `icm uninstall`. The
+    /// #342-hardened `check_icm_hook_command` requires the invoked
+    /// *binary* to actually be `icm`/`icm.exe`/`icm-post-tool*`/
+    /// `icm-pretool*`.
+    #[test]
+    fn scan_does_not_flag_a_non_icm_wrapper_that_mentions_icm_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dir_context_under(tmp.path());
+        let settings = dirs.claude_dir.join("settings.json");
+        write(
+            &settings,
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{"type":"command","command":"bash -c 'echo icm hook is mentioned here; /usr/bin/my-tool run'"}] }
+    ]
+  }
+}"#,
+        );
+        let specs = build_locations(&dirs);
+        let plan = scan(&specs, false).unwrap();
+        let hook_hits: Vec<_> = plan
+            .hits
+            .iter()
+            .filter(|h| matches!(h.detail, HitDetail::JsonHook { .. }))
+            .collect();
+        assert!(
+            hook_hits.is_empty(),
+            "a wrapper script that merely mentions 'icm hook' must not be flagged: {plan:#?}"
+        );
+    }
+
     #[test]
     fn scan_detects_copilot_bash_top_level_hook() {
         let tmp = tempfile::tempdir().unwrap();
@@ -492,6 +590,92 @@ args = ["serve"]
             HitDetail::TomlTable { table } => assert_eq!(table, "[mcp_servers.icm]"),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn scan_detects_vibe_mcp_array_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dir_context_under(tmp.path());
+        let toml_path = dirs.vibe_dir.join("config.toml");
+        write(
+            &toml_path,
+            r#"
+active_model = "mistral-medium-3.5"
+
+[[mcp_servers]]
+name = "other"
+transport = "stdio"
+command = "/x/other"
+
+[[mcp_servers]]
+name = "icm"
+transport = "stdio"
+command = "/x/icm"
+args = ["serve"]
+"#,
+        );
+        let specs = build_locations(&dirs);
+        let plan = scan(&specs, false).unwrap();
+        let hits: Vec<_> = plan
+            .hits
+            .iter()
+            .filter(|h| h.spec_label == "Mistral Vibe MCP")
+            .collect();
+        assert_eq!(hits.len(), 1, "{plan:#?}");
+        match &hits[0].detail {
+            HitDetail::TomlArrayEntry { array, entry } => {
+                assert_eq!(array, "[[mcp_servers]]");
+                assert_eq!(entry, "icm");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn scan_detects_vibe_hooks_array_entries_and_ignores_non_icm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dir_context_under(tmp.path());
+        let hooks_path = dirs.vibe_dir.join("hooks.toml");
+        write(
+            &hooks_path,
+            r#"
+[[hooks]]
+name = "rtk-rewrite"
+type = "pre_tool"
+match = "bash"
+command = "rtk hook vibe"
+
+[[hooks]]
+name = "icm-pretool"
+type = "pre_tool"
+match = "bash"
+command = "/x/icm hook pre"
+timeout = 5.0
+
+[[hooks]]
+name = "icm-post-tool"
+type = "post_tool"
+command = "/x/icm hook post"
+timeout = 10.0
+"#,
+        );
+        let specs = build_locations(&dirs);
+        let plan = scan(&specs, false).unwrap();
+        let hits: Vec<_> = plan
+            .hits
+            .iter()
+            .filter(|h| h.spec_label == "Mistral Vibe hooks")
+            .collect();
+        assert_eq!(hits.len(), 2, "{plan:#?}");
+        let names: Vec<&str> = hits
+            .iter()
+            .map(|h| match &h.detail {
+                HitDetail::TomlArrayEntry { entry, .. } => entry.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(names.contains(&"icm-pretool"));
+        assert!(names.contains(&"icm-post-tool"));
     }
 
     #[test]

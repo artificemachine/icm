@@ -5,11 +5,39 @@
 #   Linux:   ~/.config/icm/config.toml
 #   Windows: C:\Users\<user>\AppData\Roaming\icm\icm\config\config.toml
 # Or override with: ICM_CONFIG=/path/to/config.toml
+#
+# Database path resolution (highest priority first):
+#   1. --db CLI flag
+#   2. ICM_DB environment variable
+#   3. [store].path in this config file
+#   4. <project-root>/.icm/config.toml [store].path (auto-detected via git root)
+#   5. <project-root>/.icm/memories.db (auto-detected via git root)
+#   6. Platform default data directory (see src/main.rs default_db_path)
 
 [store]
 # SQLite database path (default: platform data dir).
 # Uncomment to use a custom location:
 # path = "/custom/path/to/memories.db"
+#
+# For per-project databases, set ICM_DB or create a .icm/config.toml
+# at your project root via `icm init --per-project`.
+
+[store.backup]
+# Automatic preventive backups using the SQLite Online Backup API.
+# Safe for concurrent writers — no need to stop agents while backing up.
+# Only applies to the SQLite backend.
+
+# Automatic backups are ENABLED by default (interval_days = 7, keep_backups = 5).
+# To disable, uncomment:
+# enabled = false
+
+# Create a new backup if the last one is older than this many days (default: 7).
+# interval_days = 7
+
+# Keep at most this many .backup-* files; oldest are deleted first (default: 5).
+# Set to 0 to disable rotation (backups accumulate indefinitely —
+# disk space will grow without bound).
+# keep_backups = 5
 
 [memory]
 default_importance = "medium"
@@ -20,11 +48,24 @@ decay_rate = 0.95
 # Weight threshold for automatic pruning
 prune_threshold = 0.1
 
+# Automatic consolidation of a topic once it holds more than
+# `auto_consolidate_threshold` memories. Off by default.
+#
+# WARNING — this loses content. Without an LLM summarizer
+# ([consolidate.summarizer] provider = "none", the default), the rollup keeps
+# only the summaries of the 3 heaviest memories of the topic and deletes the
+# other non-critical ones it read. With a summarizer provider configured,
+# the topic is queued for an LLM summary instead (`icm consolidate-pending`).
+# auto_consolidate_enabled = false
+# auto_consolidate_threshold = 10
+
 [embeddings]
 # Set to false to disable embeddings entirely (no model download, keyword search only)
 # enabled = false
 
-# Embedding model (fastembed model_code). Default: multilingual-e5-small (384d, 100+ languages)
+# Embedding model (fastembed model_code). Default when unset: Qdrant/multilingual-e5-large-onnx (1024d, 100+ languages).
+# The model that produced the stored vectors is recorded in the database and wins over this
+# setting; switch with `icm embed --migrate`.
 # Other options:
 #   "BAAI/bge-small-en-v1.5"              — 384d, English-only (fastest)
 #   "Xenova/bge-small-en-v1.5"            — 384d, quantized English-only
@@ -32,17 +73,17 @@ prune_threshold = 0.1
 #   "intfloat/multilingual-e5-large"      — 1024d, multilingual (best accuracy, largest)
 #   "Xenova/all-MiniLM-L12-v2"            — 384d, English
 #   "jinaai/jina-embeddings-v2-base-code" — 768d, code-optimized
-model = "intfloat/multilingual-e5-base"
+# model = "intfloat/multilingual-e5-base"
 
 [extraction]
 # Layer 0: rule-based fact extraction (zero LLM cost)
 enabled = true
 
 # Minimum keyword score to keep a fact
-min_score = 3.0
+min_score = 2.0
 
 # Maximum facts per extraction pass
-max_facts = 10
+max_facts = 20
 
 # Extract every N PostToolUse hook fires (i.e. every N tool calls in a
 # Claude Code / Gemini / Codex / Copilot session). Lower = more
@@ -55,12 +96,104 @@ extract_every = 3
 # net; set to `false` if you only want signal-rich extractions.
 store_raw = true
 
+# On each prompt, run the keyword pass above (no LLM) over what the agent
+# wrote since your previous prompt, in a background process, so what was
+# said early in a session can be recalled before any compaction. Off by
+# default: it loads the embedding model once per prompt and stores more
+# memories. `each_prompt_chars` bounds the text examined (the most recent
+# characters are kept).
+each_prompt = false
+each_prompt_chars = 65536
+
+# LLM summarizer used by the async extraction queue (`icm extract-pending`).
+# Same keys as [consolidate.summarizer] below. Default provider: "auto".
+# [extraction.summarizer]
+# provider = "auto"
+
+# LLM extraction from the conversation itself (what you and the agent
+# wrote), not only from tool output. Off by default: each excerpt is one
+# call to the extraction summarizer (needs a provider other than "none").
+[extraction.conversation]
+# At compaction and session end, queue the conversation not yet extracted.
+enabled = false
+# Also queue it during the session, on each prompt, as soon as a full
+# excerpt is written, instead of waiting for compaction.
+in_session = false
+# Characters per excerpt (one call each), excerpts kept per hook fire.
+excerpt_chars = 60000
+max_excerpts_per_fire = 12
+# Per-message caps, in characters.
+user_chars = 4000
+assistant_chars = 2000
+tool_chars = 1500
+
+# LLM summarizer used by `icm consolidate` / `consolidate-all` / `briefing`.
+# [consolidate.summarizer]
+#
+# provider:
+#   "none"                          — no LLM, lexical join (default)
+#   "auto"                          — the CLI of the agent that fired the
+#                                     hook (Claude Code, Codex, Gemini);
+#                                     "none" under any other agent; never
+#                                     picks an API-key provider
+#   "claude" | "codex" | "gemini"   — the CLI you are logged into (no key)
+#   "ollama"                        — local Ollama daemon (model required)
+#   "anthropic" | "openai" | "google" — the vendor API, with a key read from
+#                                     the environment. The text being
+#                                     summarized (for [extraction.summarizer]:
+#                                     raw tool output) goes to that vendor
+#                                     under its data terms — a free-tier
+#                                     Gemini key lets Google use and review
+#                                     it (https://ai.google.dev/gemini-api/terms).
+# provider = "none"
+#
+# Empty = the provider's current low-cost model (claude-haiku-4-5,
+# gpt-6-luna, gemini-3.5-flash-lite, …).
+# model = ""
+#
+# Approximate token budget for the summary, and per-call timeout (retries
+# on 429 / 5xx included).
+# max_tokens = 400
+# timeout_secs = 60
+#
+# API-key providers only. `api_key_env` is the NAME of the environment
+# variable holding the key — never the key itself, which does not belong in
+# this file. Empty = ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY on
+# the vendor's own host, and no key at all for any other base_url.
+# api_key_env = ""
+#
+# API-key providers only: endpoint override. With provider = "openai" this
+# reaches any OpenAI-compatible server (OpenRouter, Mistral, Groq, vLLM,
+# LM Studio, …); `model` is then required, and a key is sent only if
+# `api_key_env` is set. OpenAI's regional endpoints
+# (https://eu.api.openai.com/v1, …) count as OpenAI. Write it as
+# scheme://host[:port]/path, without query string. Use https:// — plain
+# http:// is refused for vendor hosts and flagged by `icm config` for any
+# host that is not loopback.
+# base_url = ""
+#
+# provider = "anthropic" only: required by an API key that is not scoped to
+# a single workspace.
+# workspace_id = ""
+
 [recall]
-# Layer 2: context injection before sessions
+# Layer 2: memories injected on each prompt (UserPromptSubmit hook)
 enabled = true
 
 # Maximum memories to inject
-limit = 15
+limit = 5
+
+# Running `icm serve --http` to ask first (e.g. "http://127.0.0.1:11435").
+# It keeps the embedding model loaded, so the hook's recall is hybrid
+# (keywords and meaning) instead of keywords only, at no model-load cost.
+# No answer within server_timeout_ms, an error or no memory: the hook uses
+# its own keyword recall. Empty: off.
+server_url = ""
+# Variable holding the server's --token, if it has one.
+server_token_env = ""
+# Maximum memories to inject from the server.
+server_limit = 10
+server_timeout_ms = 800
 
 [wakeup]
 # SessionStart hook (Layer 1): wake-up pack of critical/high-importance

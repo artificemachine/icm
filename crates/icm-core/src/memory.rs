@@ -38,7 +38,7 @@ impl Memory {
     pub fn new(topic: String, summary: String, importance: Importance) -> Self {
         let now = Utc::now();
         Self {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             created_at: now,
             updated_at: now,
             last_accessed: now,
@@ -102,6 +102,35 @@ pub enum Importance {
     Low,
 }
 
+/// Local total order on `Importance` (Critical > High > Medium > Low).
+/// `Importance` does not implement `Ord` because the project does not want
+/// to imply a globally meaningful ordering across all uses (presentation,
+/// filtering, etc.) — this is deliberately scoped to dedup/merge decisions.
+fn importance_rank(i: Importance) -> u8 {
+    match i {
+        Importance::Critical => 4,
+        Importance::High => 3,
+        Importance::Medium => 2,
+        Importance::Low => 1,
+    }
+}
+
+/// Return the higher-priority importance. Any dedup/near-dup merge path
+/// should use this instead of blindly adopting the incoming value: a
+/// near-duplicate MCP `icm_memory_store` call defaults to `Medium` when the
+/// caller omits `importance`, and using it as-is would silently downgrade
+/// an existing `Critical` memory to `Medium` — making it eligible for decay
+/// and prune despite the "critical = never forget" contract (audit
+/// finding). "Re-store with a higher priority upgrades; it never
+/// downgrades."
+pub fn max_importance(a: Importance, b: Importance) -> Importance {
+    if importance_rank(a) >= importance_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 impl fmt::Display for Importance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -137,6 +166,13 @@ pub enum MemorySource {
     Conversation {
         thread_id: String,
     },
+    /// Distilled by `extract-pending` from queued captures of `project`:
+    /// `tool` names what was captured (`Bash`, `Read`, … or `conversation`
+    /// for a conversation excerpt), several joined by `,`.
+    Extracted {
+        tool: String,
+        project: String,
+    },
     Manual,
 }
 
@@ -145,6 +181,7 @@ impl fmt::Display for MemorySource {
         match self {
             Self::ClaudeCode { session_id, .. } => write!(f, "claude-code:{session_id}"),
             Self::Conversation { thread_id } => write!(f, "conversation:{thread_id}"),
+            Self::Extracted { tool, project } => write!(f, "extracted:{project}:{tool}"),
             Self::Manual => write!(f, "manual"),
         }
     }

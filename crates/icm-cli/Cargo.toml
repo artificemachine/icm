@@ -1,7 +1,12 @@
+# release-please tracks the whole repository (package "." in
+# release-please-config.json), so a feat/fix commit anywhere, including one
+# that only touches icm-core, icm-store, icm-mcp or the root Cargo.lock,
+# opens a release PR (issue #458). The four crates share one version: the
+# release PR rewrites it in each Cargo.toml and in Cargo.lock.
 [package]
 name = "icm-cli"
-version = "0.10.57"
-edition = "2021"
+version = "0.11.6"
+edition = "2024"
 description = "Permanent memory for AI agents"
 license = "Apache-2.0"
 repository = "https://github.com/rtk-ai/icm"
@@ -17,8 +22,17 @@ path = "src/main.rs"
 # `ICM_DB_BACKEND` (issue #301). Backends are additive; for a lean build
 # (e.g. SQLite-only) use `--no-default-features --features
 # "embeddings,tui,http-api,backend-sqlite"`.
-default = ["embeddings", "tui", "http-api", "backend-sqlite", "postgres", "opensearch"]
+default = ["embeddings-static", "tui", "http-api", "backend-sqlite", "postgres", "opensearch"]
+# Code-level embeddings (no ort backend); pick a variant below. Kept as a
+# feature so all `#[cfg(feature = "embeddings")]` code stays unchanged.
 embeddings = ["icm-core/embeddings", "icm-mcp/embeddings"]
+# Default: static onnxruntime (unchanged behavior). The published binaries and
+# install.sh/tap use this.
+embeddings-static = ["embeddings", "icm-core/embeddings-static"]
+# load-dynamic variant (issue #345): compiles with no build-time onnxruntime,
+# so `brew install` (homebrew-core) can build it with embeddings. Used as
+# `--no-default-features --features "embeddings-dynamic,backend-sqlite,tui,http-api"`.
+embeddings-dynamic = ["embeddings", "icm-core/embeddings-dynamic", "dep:zip"]
 tui = ["dep:ratatui", "dep:crossterm"]
 # Storage backends (additive). SQLite is in-process; postgres / opensearch
 # are network-accessible so several `icm` processes / Kubernetes replicas
@@ -28,10 +42,14 @@ postgres = ["icm-store/postgres", "icm-mcp/postgres"]
 opensearch = ["icm-store/opensearch", "icm-mcp/opensearch"]
 # Persistent local HTTP server (`icm serve --http`) reusing the warm
 # store + embedder. Lightweight: just axum + tokio. Issue #290.
-http-api = ["dep:axum", "dep:tokio"]
+http-api = ["dep:axum", "dep:tokio", "dep:axum-server", "dep:rustls", "dep:rcgen", "dep:tower-http", "dep:hyper-util"]
 # Full web dashboard (SvelteKit SPA + auth). Pulls everything `http-api`
 # does plus the embedded-assets stack.
 web = ["http-api", "dep:tower-http", "dep:rust-embed", "dep:mime_guess", "dep:getrandom"]
+# Benchmark suite (`icm bench*`): ~30 KB of synthetic fixtures + an agent
+# harness that shells out to `claude`. Dev/CI tooling, not shipped in the
+# production binary (audit finding).
+bench = []
 # `openssl` is not used directly in our source code, but it gets pulled
 # transitively via reqwest / hyper-tls / etc. (depending on the active
 # feature set). On cross-builds (e.g. aarch64-unknown-linux-gnu) the
@@ -51,6 +69,11 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 chrono = { workspace = true }
 directories = { workspace = true }
+# Cross-platform PATH-based executable lookup (issue #428): the hand-rolled
+# check this replaced hardcoded the Unix `:` PATH separator and never tried
+# a `.exe`/`PATHEXT` suffix, so it silently found nothing on Windows for
+# every tool `icm init` detects, not just OpenCode Desktop.
+which = { version = "8", default-features = false, features = ["real-sys"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
@@ -60,15 +83,22 @@ tracing-subscriber = { workspace = true }
 # explanation in [features] above). Cross-builds need it; native
 # builds don't pull it in.
 openssl = { version = "0.10", optional = true }
+# Used by summarizer.rs (local Ollama calls) and upgrade.rs (self-update
+# download) — NOT cloud-sync-exclusive, keep even though cloud.rs is gone.
 ureq = { workspace = true }
-rpassword = { workspace = true }
 sha2 = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
+# Only the load-dynamic embeddings build needs zip (Windows onnxruntime asset).
+zip = { workspace = true, optional = true }
 ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+axum-server = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
@@ -78,17 +108,28 @@ walkdir = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [package.metadata.deb]
 maintainer = "Patrick Szymkowiak"
-copyright = "2024-2026 Patrick Szymkowiak"
+copyright = "2025-2026 RTK AI"
 extended-description = "Permanent memory for AI agents — MCP server with hybrid search, temporal decay, and multilingual embeddings."
 section = "utility"
 priority = "optional"
-assets = [["target/release/icm", "usr/bin/", "755"]]
+# THIRD-PARTY-LICENSES.md is written by scripts/third-party-licenses.sh
+# before packaging (issue #514).
+assets = [
+    ["target/release/icm", "usr/bin/", "755"],
+    ["../../LICENSE", "usr/share/doc/icm-cli/", "644"],
+    ["../../THIRD-PARTY-LICENSES.md", "usr/share/doc/icm-cli/", "644"],
+]
 
 [package.metadata.generate-rpm]
-assets = [{ source = "target/release/icm", dest = "/usr/bin/icm", mode = "755" }]
+assets = [
+    { source = "target/release/icm", dest = "/usr/bin/icm", mode = "755" },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/icm-cli/LICENSE", mode = "644", doc = true },
+    { source = "../../THIRD-PARTY-LICENSES.md", dest = "/usr/share/licenses/icm-cli/THIRD-PARTY-LICENSES.md", mode = "644", doc = true },
+]

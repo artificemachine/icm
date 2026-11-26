@@ -120,7 +120,7 @@ pub(crate) fn strip_json_hooks(value: &mut Value, field: HookCommandField) -> St
                     inner.retain(|h| {
                         h.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|s| !crate::cmd_matches_icm_pattern(s, "icm hook"))
+                            .map(|s| crate::check_icm_hook_command(s).is_none())
                             .unwrap_or(true)
                     });
                     removed += before - inner.len();
@@ -140,7 +140,7 @@ pub(crate) fn strip_json_hooks(value: &mut Value, field: HookCommandField) -> St
                     entry
                         .get("bash")
                         .and_then(|b| b.as_str())
-                        .map(|s| !crate::cmd_matches_icm_pattern(s, "icm hook"))
+                        .map(|s| crate::check_icm_hook_command(s).is_none())
                         .unwrap_or(true)
                 });
                 removed += before - event_arr.len();
@@ -189,6 +189,64 @@ pub(crate) fn strip_toml_table(value: &mut toml::Value, table: &str, entry: &str
     } else {
         StripResult::NoOp
     }
+}
+
+// =========================================================================
+// TOML: [[array]] entries (Mistral Vibe)
+// =========================================================================
+
+/// Remove the `[[<array>]]` entry whose `name` is `name` from a Mistral
+/// Vibe config (canonically the `[[mcp_servers]] name = "icm"` entry).
+/// Cleans up an emptied parent array. Round-trips through `toml`, which
+/// loses comments — symmetric with `inject_vibe_mcp_server` in `main.rs`.
+pub(crate) fn strip_toml_mcp_array(
+    value: &mut toml::Value,
+    array: &str,
+    name: &str,
+) -> StripResult {
+    let Some(root) = value.as_table_mut() else {
+        return StripResult::NoOp;
+    };
+    let Some(entries) = root.get_mut(array).and_then(|v| v.as_array_mut()) else {
+        return StripResult::NoOp;
+    };
+    let before = entries.len();
+    entries.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(name));
+    let removed = before - entries.len();
+    if removed == 0 {
+        return StripResult::NoOp;
+    }
+    if entries.is_empty() {
+        root.remove(array);
+    }
+    StripResult::Removed { removed }
+}
+
+/// Remove every ICM-bearing `[[hooks]]` entry from a Mistral Vibe
+/// hooks.toml (entries whose `command` invokes the icm binary). Drops
+/// the `hooks` array entirely when nothing non-ICM survives.
+pub(crate) fn strip_toml_hooks_array(value: &mut toml::Value) -> StripResult {
+    let Some(root) = value.as_table_mut() else {
+        return StripResult::NoOp;
+    };
+    let Some(entries) = root.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+        return StripResult::NoOp;
+    };
+    let before = entries.len();
+    entries.retain(|e| {
+        e.get("command")
+            .and_then(|c| c.as_str())
+            .map(|cmd| crate::check_icm_hook_command(cmd).is_none())
+            .unwrap_or(true)
+    });
+    let removed = before - entries.len();
+    if removed == 0 {
+        return StripResult::NoOp;
+    }
+    if entries.is_empty() {
+        root.remove("hooks");
+    }
+    StripResult::Removed { removed }
 }
 
 // =========================================================================
@@ -349,11 +407,13 @@ pub(crate) fn apply_yaml_continue(content: &str) -> String {
 // =========================================================================
 
 /// Result of `strip_markdown_block`: either a rewritten string, the
-/// signal to delete the file (block was the only content), or a no-op.
+/// signal to delete the file (block was the only content), a no-op, or an
+/// ambiguous case that needs manual review rather than a guess.
 pub(crate) enum MarkdownOutcome {
     NoOp,
     Rewrite(String),
     DeleteFile,
+    Ambiguous { reason: String },
 }
 
 pub(crate) fn strip_markdown_block(content: &str) -> MarkdownOutcome {
@@ -362,16 +422,32 @@ pub(crate) fn strip_markdown_block(content: &str) -> MarkdownOutcome {
     let Some(start) = content.find(START) else {
         return MarkdownOutcome::NoOp;
     };
-    let end = content
-        .find(END)
-        .map(|o| o + END.len())
-        .unwrap_or(content.len());
-    let before = &content[..start];
-    let after = if end <= content.len() {
-        &content[end..]
-    } else {
-        ""
+    // Audit finding: a missing (or user-edited-away) END marker used to
+    // fall back to `content.len()` — treating everything from START to the
+    // end of the file as "the block" to strip, up to and including
+    // deleting the WHOLE FILE if nothing preceded START. A marker that
+    // ended up before START (e.g. from manual editing) hit the same
+    // `end <= content.len()` path and silently duplicated content instead.
+    // Neither case can be resolved by guessing — flag it for manual review
+    // instead, matching the `Ambiguous` contract every other stripper here
+    // already uses.
+    let Some(end_marker_at) = content.find(END) else {
+        return MarkdownOutcome::Ambiguous {
+            reason: "found <!-- icm:start --> but no matching <!-- icm:end --> \
+                     (the file may have been edited by hand)"
+                .to_string(),
+        };
     };
+    if end_marker_at < start {
+        return MarkdownOutcome::Ambiguous {
+            reason: "<!-- icm:end --> appears before <!-- icm:start --> \
+                     (the file may have been edited by hand)"
+                .to_string(),
+        };
+    }
+    let end = end_marker_at + END.len();
+    let before = &content[..start];
+    let after = &content[end..];
     if before.trim().is_empty() && after.trim().is_empty() {
         return MarkdownOutcome::DeleteFile;
     }
@@ -403,7 +479,8 @@ pub(crate) fn rewrite_json_mcp(path: &std::path::Path, dotted_key: &str) -> Resu
     let result = strip_json_mcp_server(&mut value, dotted_key);
     if matches!(result, StripResult::Removed { .. }) {
         let out = serde_json::to_string_pretty(&value)?;
-        std::fs::write(path, out).with_context(|| format!("cannot write {}", path.display()))?;
+        super::atomic_write(path, out.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(result)
 }
@@ -416,7 +493,8 @@ pub(crate) fn rewrite_json_hooks(
     let result = strip_json_hooks(&mut value, field);
     if matches!(result, StripResult::Removed { .. }) {
         let out = serde_json::to_string_pretty(&value)?;
-        std::fs::write(path, out).with_context(|| format!("cannot write {}", path.display()))?;
+        super::atomic_write(path, out.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(result)
 }
@@ -428,11 +506,42 @@ pub(crate) fn rewrite_toml(
 ) -> Result<StripResult> {
     let content =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut value: toml::Value = content.parse()?;
+    let mut value: toml::Value = toml::from_str(&content)?;
     let result = strip_toml_table(&mut value, table, entry);
     if matches!(result, StripResult::Removed { .. }) {
         let out = toml::to_string(&value)?;
-        std::fs::write(path, out).with_context(|| format!("cannot write {}", path.display()))?;
+        super::atomic_write(path, out.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn rewrite_toml_mcp_array(
+    path: &std::path::Path,
+    array: &str,
+    name: &str,
+) -> Result<StripResult> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut value: toml::Value = toml::from_str(&content)?;
+    let result = strip_toml_mcp_array(&mut value, array, name);
+    if matches!(result, StripResult::Removed { .. }) {
+        let out = toml::to_string_pretty(&value)?;
+        super::atomic_write(path, out.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn rewrite_toml_hooks_array(path: &std::path::Path) -> Result<StripResult> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut value: toml::Value = toml::from_str(&content)?;
+    let result = strip_toml_hooks_array(&mut value);
+    if matches!(result, StripResult::Removed { .. }) {
+        let out = toml::to_string_pretty(&value)?;
+        super::atomic_write(path, out.as_bytes())
+            .with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(result)
 }
@@ -443,7 +552,7 @@ pub(crate) fn rewrite_yaml_continue(path: &std::path::Path) -> Result<StripResul
     let result = strip_yaml_continue(&content);
     if matches!(result, StripResult::Removed { .. }) {
         let new_content = apply_yaml_continue(&content);
-        std::fs::write(path, new_content)
+        super::atomic_write(path, new_content.as_bytes())
             .with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(result)
@@ -455,7 +564,7 @@ pub(crate) fn rewrite_markdown(path: &std::path::Path) -> Result<StripResult> {
     match strip_markdown_block(&content) {
         MarkdownOutcome::NoOp => Ok(StripResult::NoOp),
         MarkdownOutcome::Rewrite(new) => {
-            std::fs::write(path, new)
+            super::atomic_write(path, new.as_bytes())
                 .with_context(|| format!("cannot write {}", path.display()))?;
             Ok(StripResult::Removed { removed: 1 })
         }
@@ -464,6 +573,7 @@ pub(crate) fn rewrite_markdown(path: &std::path::Path) -> Result<StripResult> {
                 .with_context(|| format!("cannot delete {}", path.display()))?;
             Ok(StripResult::DeleteFile)
         }
+        MarkdownOutcome::Ambiguous { reason } => Ok(StripResult::Ambiguous { reason }),
     }
 }
 
@@ -583,7 +693,7 @@ hello = "world"
 command = "/x/icm"
 args = ["serve"]
 "#;
-        let mut v: toml::Value = src.parse().unwrap();
+        let mut v: toml::Value = toml::from_str(src).unwrap();
         let r = strip_toml_table(&mut v, "mcp_servers", "icm");
         assert_eq!(r, StripResult::Removed { removed: 1 });
         // mcp_servers parent had only icm -> dropped.
@@ -601,11 +711,112 @@ command = "/x/icm"
 [mcp_servers.other]
 command = "/x/o"
 "#;
-        let mut v: toml::Value = src.parse().unwrap();
+        let mut v: toml::Value = toml::from_str(src).unwrap();
         let r = strip_toml_table(&mut v, "mcp_servers", "icm");
         assert_eq!(r, StripResult::Removed { removed: 1 });
         assert!(v["mcp_servers"].get("other").is_some());
         assert!(v["mcp_servers"].get("icm").is_none());
+    }
+
+    #[test]
+    fn strip_toml_mcp_array_removes_icm_entry_and_cascades() {
+        let src = r#"
+active_model = "mistral-medium-3.5"
+
+[[mcp_servers]]
+name = "icm"
+transport = "stdio"
+command = "/x/icm"
+args = ["serve"]
+"#;
+        let mut v: toml::Value = toml::from_str(src).unwrap();
+        let r = strip_toml_mcp_array(&mut v, "mcp_servers", "icm");
+        assert_eq!(r, StripResult::Removed { removed: 1 });
+        // Array had only icm -> dropped.
+        assert!(v.get("mcp_servers").is_none());
+        // Sibling scalar preserved.
+        assert_eq!(v["active_model"].as_str().unwrap(), "mistral-medium-3.5");
+    }
+
+    #[test]
+    fn strip_toml_mcp_array_keeps_sibling_entries() {
+        let src = r#"
+[[mcp_servers]]
+name = "icm"
+command = "/x/icm"
+
+[[mcp_servers]]
+name = "other"
+command = "/x/o"
+"#;
+        let mut v: toml::Value = toml::from_str(src).unwrap();
+        let r = strip_toml_mcp_array(&mut v, "mcp_servers", "icm");
+        assert_eq!(r, StripResult::Removed { removed: 1 });
+        let entries = v["mcp_servers"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"].as_str().unwrap(), "other");
+    }
+
+    #[test]
+    fn strip_toml_mcp_array_noop_when_absent() {
+        let src = "[[mcp_servers]]\nname = \"other\"\n";
+        let mut v: toml::Value = toml::from_str(src).unwrap();
+        assert_eq!(
+            strip_toml_mcp_array(&mut v, "mcp_servers", "icm"),
+            StripResult::NoOp
+        );
+    }
+
+    #[test]
+    fn strip_toml_hooks_array_removes_icm_keeps_non_icm() {
+        let src = r#"
+[[hooks]]
+name = "rtk-rewrite"
+type = "pre_tool"
+match = "bash"
+command = "rtk hook vibe"
+
+[[hooks]]
+name = "icm-pretool"
+type = "pre_tool"
+match = "bash"
+command = "/x/icm hook pre"
+"#;
+        let mut v: toml::Value = toml::from_str(src).unwrap();
+        let r = strip_toml_hooks_array(&mut v);
+        assert_eq!(r, StripResult::Removed { removed: 1 });
+        let entries = v["hooks"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"].as_str().unwrap(), "rtk-rewrite");
+    }
+
+    #[test]
+    fn strip_toml_hooks_array_drops_hooks_key_when_only_icm_remains() {
+        let src = r#"
+[[hooks]]
+name = "icm-post-tool"
+type = "post_tool"
+command = "/x/icm hook post"
+"#;
+        let mut v: toml::Value = toml::from_str(src).unwrap();
+        let r = strip_toml_hooks_array(&mut v);
+        assert_eq!(r, StripResult::Removed { removed: 1 });
+        assert!(v.get("hooks").is_none());
+    }
+
+    #[test]
+    fn strip_toml_hooks_array_ignores_wrapper_that_mentions_icm_hook() {
+        // Symmetric with the JSON hardening (#342): a command that merely
+        // mentions "icm hook" but doesn't invoke an icm binary must not
+        // be flagged for removal.
+        let src = r#"
+[[hooks]]
+name = "notes"
+type = "post_agent"
+command = "bash -c 'echo icm hook is mentioned; /usr/bin/my-tool run'"
+"#;
+        let mut v: toml::Value = toml::from_str(src).unwrap();
+        assert_eq!(strip_toml_hooks_array(&mut v), StripResult::NoOp);
     }
 
     #[test]
@@ -676,12 +887,39 @@ mcpServers:
         assert!(matches!(strip_markdown_block(src), MarkdownOutcome::NoOp));
     }
 
+    /// Audit regression: a missing END marker used to fall back to
+    /// `content.len()`, treating everything after START — including the
+    /// user's own content — as part of the block to strip. Here that would
+    /// have deleted "my own notes below, please keep these" outright.
+    #[test]
+    fn strip_markdown_block_is_ambiguous_when_end_marker_is_missing() {
+        let src = "intro\n<!-- icm:start -->\nblock\nmy own notes below, please keep these\n";
+        match strip_markdown_block(src) {
+            MarkdownOutcome::Ambiguous { .. } => {}
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+    }
+
+    /// Audit regression: an END marker appearing before START (e.g. from
+    /// manual editing) hit the same `end <= content.len()` path and
+    /// silently duplicated the in-between region into both `before` and
+    /// `after` instead of being flagged.
+    #[test]
+    fn strip_markdown_block_is_ambiguous_when_end_precedes_start() {
+        let src = "<!-- icm:end -->\nstuff\n<!-- icm:start -->\nblock\n";
+        match strip_markdown_block(src) {
+            MarkdownOutcome::Ambiguous { .. } => {}
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+    }
+
     impl std::fmt::Debug for MarkdownOutcome {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
                 MarkdownOutcome::NoOp => write!(f, "NoOp"),
                 MarkdownOutcome::Rewrite(_) => write!(f, "Rewrite(..)"),
                 MarkdownOutcome::DeleteFile => write!(f, "DeleteFile"),
+                MarkdownOutcome::Ambiguous { reason } => write!(f, "Ambiguous({reason})"),
             }
         }
     }

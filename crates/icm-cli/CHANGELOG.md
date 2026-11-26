@@ -1,5 +1,255 @@
 # Changelog
 
+## [0.11.6](https://github.com/rtk-ai/icm/compare/icm-v0.11.5...icm-v0.11.6) (2026-11-25)
+
+
+### Features
+
+* **hooks:** keyword pass over the agent's last turn on each prompt ([2dd92c3](https://github.com/rtk-ai/icm/commit/2dd92c3763bfbd7a60c0681f075fdd3c661e2f92))
+* **hooks:** keyword pass over the agent's last turn on each prompt ([d98a486](https://github.com/rtk-ai/icm/commit/d98a486ed910d04b621a7427169c0a138f72a8e1))
+* **serve:** HTTPS and hardening for icm serve --http ([856b31a](https://github.com/rtk-ai/icm/commit/856b31a2b3f3ea5ea91cc072bc9b6accd68f6bb3))
+* **serve:** HTTPS for icm serve --http ([d909052](https://github.com/rtk-ai/icm/commit/d9090529dc02bae4a9a9b71c345e92924ce77904))
+
+
+### Bug Fixes
+
+* **embeddings:** download onnxruntime from NuGet, GitHub releases are gone ([97f301e](https://github.com/rtk-ai/icm/commit/97f301e6f531b8e6f5255e548c81d26c2cf0c6cc))
+* **embeddings:** download onnxruntime from NuGet, GitHub releases are gone ([9d1ca4a](https://github.com/rtk-ai/icm/commit/9d1ca4a6515f0d90fcf1ed6f3e0082c98004b71f)), closes [#562](https://github.com/rtk-ai/icm/issues/562)
+* extraction limits, init flags, duplicate preferences, local auto fallback ([e5bda6c](https://github.com/rtk-ai/icm/commit/e5bda6c873e44007d93752ba21bf8b501dd26d4e))
+* **extraction:** auto provider stays local under unrecognised agents ([6d5a8d2](https://github.com/rtk-ai/icm/commit/6d5a8d2fb337b9827436578cb34dbca0eb6075e7))
+* honor extraction limits, persist init flags, no duplicate preferences ([e3f3db2](https://github.com/rtk-ai/icm/commit/e3f3db22d0efcfac27e141fa1cd98e87b9de2edb))
+* **recall:** find Korean words with particles in the substring fallback ([6b175ca](https://github.com/rtk-ai/icm/commit/6b175cab3123bee4ece38f98b3af43c4c647f969))
+* **recall:** find Korean words with particles in the substring fallback ([f518c29](https://github.com/rtk-ai/icm/commit/f518c299d0692f4426d559968ca9a5bcb926a608)), closes [#539](https://github.com/rtk-ai/icm/issues/539)
+* **recall:** keep Korean substring matches when another word is ranked ([e77e202](https://github.com/rtk-ai/icm/commit/e77e2024e735b6df4a139188bc65726e2d126025)), closes [#539](https://github.com/rtk-ai/icm/issues/539)
+* **serve:** harden icm serve --http for a public bind ([00952c2](https://github.com/rtk-ai/icm/commit/00952c2af0135e230324ec6a929441c4cb2d2eed))
+
+## [0.11.5](https://github.com/rtk-ai/icm/compare/icm-v0.11.4...icm-v0.11.5) (2026-10-21)
+
+
+### Features
+
+* **cli:** add Mistral Vibe init integration ([4f99066](https://github.com/rtk-ai/icm/commit/4f990660371d2c0c307ef0553ad54bba151da363))
+* **hooks:** extract facts from the conversation at compaction and session end ([399dff2](https://github.com/rtk-ai/icm/commit/399dff27c2ead32dc94bb7841f32e4b40489eccd))
+* **hooks:** queue full conversation excerpts during the session ([3f36875](https://github.com/rtk-ai/icm/commit/3f368759206adffa35b2cb34c61e27623a0ee9f8))
+* **hooks:** recall through a running icm serve --http when [recall] server_url is set ([68d0a36](https://github.com/rtk-ai/icm/commit/68d0a36f3efae5f0e9cc081351717f6b14a09f75))
+* **recall:** return the raw relevance (bm25, similarity) beside the normalized score ([6984307](https://github.com/rtk-ai/icm/commit/69843076eff5d50dc28f87e20d93423b61713d58)), closes [#521](https://github.com/rtk-ai/icm/issues/521)
+* **recall:** several queries in one call, ranked apart and merged ([115f8fa](https://github.com/rtk-ai/icm/commit/115f8facb5d8d343e9d083cbb25ddc8e6ee4ae14)), closes [#522](https://github.com/rtk-ai/icm/issues/522)
+
+
+### Bug Fixes
+
+* **cli:** quote the icm path in Mistral Vibe hooks for cmd.exe ([fa12c14](https://github.com/rtk-ai/icm/commit/fa12c144de55e954c4374ed27ae23b2fe2835b8a))
+* **cli:** read Mistral Vibe's TOML files as documents ([8a44286](https://github.com/rtk-ai/icm/commit/8a44286be836dea9792053ba6825a514dbfb51c6))
+* **config:** make conversation extraction opt-in, sizes in the TOML ([5c6112c](https://github.com/rtk-ai/icm/commit/5c6112c992fb3419eaec7a9a55b68d817401dab7))
+* **embeddings:** download models from a Xet CDN without Content-Range ([#507](https://github.com/rtk-ai/icm/issues/507)) ([c50fae2](https://github.com/rtk-ai/icm/commit/c50fae2e4296cb3de66e40c972081aa4224aaed5))
+* **embeddings:** restart a resumed download by reopening the file ([083854b](https://github.com/rtk-ai/icm/commit/083854b3fe57ed5807ad4abca064a6d09da357c2))
+* **extract:** date distilled facts at their capture and record where they came from ([060f9a4](https://github.com/rtk-ai/icm/commit/060f9a4d3b1026f62a09209017e1c3d042eb935b)), closes [#520](https://github.com/rtk-ai/icm/issues/520)
+* **extract:** store only list items from the extraction reply ([#509](https://github.com/rtk-ai/icm/issues/509)) ([bac5ea1](https://github.com/rtk-ai/icm/commit/bac5ea1cfefbeb6f12994d83cc67a5359d1ecf7b))
+* **hooks:** honor [recall] enabled and limit in the prompt hook ([b0eda0a](https://github.com/rtk-ai/icm/commit/b0eda0a5b55524233458c6efddf92668157dd843))
+* **hooks:** make in-session extraction opt-in ([cf48655](https://github.com/rtk-ai/icm/commit/cf48655005bbb13f316ff2f0a797c2c9cf7c19ad))
+* **init:** install an OpenCode V2 plugin for OpenCode 2 ([1a77835](https://github.com/rtk-ai/icm/commit/1a77835bbbe1ca5401196e4bfcfb43b1a9788e0a)), closes [#516](https://github.com/rtk-ai/icm/issues/516)
+* **install:** fall back to musl when the gnu archive is not published ([#477](https://github.com/rtk-ai/icm/issues/477)) ([dfe22a8](https://github.com/rtk-ai/icm/commit/dfe22a8009a35d87f7f437d38c1a367e5c66480e))
+* **mcp:** answer each request on the protocol version it declares ([#432](https://github.com/rtk-ai/icm/issues/432)) ([0a7c58f](https://github.com/rtk-ai/icm/commit/0a7c58f5da6f32117e8029f7b3da83e7509d667b))
+* **release:** ship LICENSE and third-party licenses, attribute benchmark data ([#514](https://github.com/rtk-ai/icm/issues/514)) ([12f2a10](https://github.com/rtk-ai/icm/commit/12f2a10f25c270a3098a0ad0dcfec7f053a656c4))
+
+## [0.11.4](https://github.com/rtk-ai/icm/compare/icm-v0.11.3...icm-v0.11.4) (2026-10-08)
+
+
+### Bug Fixes
+
+* **deps:** release the dependency updates and their security fixes ([#503](https://github.com/rtk-ai/icm/issues/503)) ([f5ca48c](https://github.com/rtk-ai/icm/commit/f5ca48ca18e7557be6b2b396a7ad68cd6d057cba))
+
+## [0.11.3](https://github.com/rtk-ai/icm/compare/icm-v0.11.2...icm-v0.11.3) (2026-10-08)
+
+
+### Features
+
+* **mcp:** give recalled memories their id and links, and a tool to follow them ([#498](https://github.com/rtk-ai/icm/issues/498)) ([61e54f3](https://github.com/rtk-ai/icm/commit/61e54f30be6a44c50fe0ae44a0357cb02634c9c4))
+
+
+### Bug Fixes
+
+* **summarizer,hook:** cheap claude worker and one briefing refresh per window ([#473](https://github.com/rtk-ai/icm/issues/473)) ([fc1daa5](https://github.com/rtk-ai/icm/commit/fc1daa50a62caf4dec6c73ca5fce610d8c3b182e))
+
+## [0.11.2](https://github.com/rtk-ai/icm/compare/icm-v0.11.1...icm-v0.11.2) (2026-10-07)
+
+
+### Bug Fixes
+
+* **release:** count commits from every crate and version them together ([#493](https://github.com/rtk-ai/icm/issues/493)) ([d4be9fb](https://github.com/rtk-ai/icm/commit/d4be9fb52389783847dde01cc98660aff37a9147))
+* **release:** keep Cargo.lock in step with the released version ([9da9bb9](https://github.com/rtk-ai/icm/commit/9da9bb92b9bea48d7957b935da08c95520461978))
+
+## [0.11.1](https://github.com/rtk-ai/icm/compare/icm-v0.11.0...icm-v0.11.1) (2026-10-07)
+
+
+### Bug Fixes
+
+* **install:** the Windows installer runs from a file; correct next steps ([53fbeef](https://github.com/rtk-ai/icm/commit/53fbeefeabcf6de4d8b7b01c3604f5afcbbdbc23))
+* **upgrade:** never replace a working binary with one that does not start ([3f0b86a](https://github.com/rtk-ai/icm/commit/3f0b86aba0ebd19264190144e1b8dcfdfe210288))
+* **windows:** icm.exe where PowerShell would run Invoke-Command; uninstall leaves nothing ([#487](https://github.com/rtk-ai/icm/issues/487)) ([97f77b9](https://github.com/rtk-ai/icm/commit/97f77b93d9a1118a6ba005b3a23c8479948f03ae))
+
+## [0.11.0](https://github.com/rtk-ai/icm/compare/icm-v0.10.65...icm-v0.11.0) (2026-10-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* **consolidate:** `icm_memory_consolidate` needs `ids` to replace anything. Called with only `topic` (or `topic` and `summary`), which used to replace the whole topic, it now writes nothing and answers with the topic's memories and their ids, to be passed back in `ids`.
+
+### Features
+
+* **recall:** rank-fusion recall engine v2, now the default ([ce3e7d0](https://github.com/rtk-ai/icm/commit/ce3e7d0ac12716b5cbff1f6288b90ba4daf0856a))
+* **summarizer:** API-key providers; consolidate only what was summarized ([f8b61f6](https://github.com/rtk-ai/icm/commit/f8b61f61658997f0583decca96e421049c75e232))
+* **web:** 3D memory-relationship graph with topic clustering ([#470](https://github.com/rtk-ai/icm/issues/470)) ([046c3a7](https://github.com/rtk-ai/icm/commit/046c3a7305d3ba4105d39f5b6f9a8c2362a17f6e))
+
+
+### Bug Fixes
+
+* **consolidate:** consolidate_ids replaces only the memories that were read ([61c3f38](https://github.com/rtk-ai/icm/commit/61c3f387d5e03e3ec8cb66fd6912a7dca1abd578))
+* **store:** open without the write lock and keep vectors across a model change ([3b20919](https://github.com/rtk-ai/icm/commit/3b209199092139b6b5a9166cdc804a4d4f63361d))
+
+## [0.10.65](https://github.com/rtk-ai/icm/compare/icm-v0.10.64...icm-v0.10.65) (2026-09-08)
+
+
+### Bug Fixes
+
+* **release:** document that Cargo.lock changes need a paired crate commit ([#463](https://github.com/rtk-ai/icm/issues/463)) ([0a485c3](https://github.com/rtk-ai/icm/commit/0a485c3459c85439e1231f8e708973fa0726f4bd))
+
+## [0.10.64](https://github.com/rtk-ai/icm/compare/icm-v0.10.63...icm-v0.10.64) (2026-09-08)
+
+
+### Features
+
+* **consolidate:** async consolidation queue for LLM-backed summarization ([#179](https://github.com/rtk-ai/icm/issues/179)) ([#444](https://github.com/rtk-ai/icm/issues/444)) ([4e370e9](https://github.com/rtk-ai/icm/commit/4e370e955494b35dd1a91bcbbccb6abdf4b6ed19))
+* **embeddings:** bump fastembed 4-&gt;6, switch default model to e5-large ([60f7acd](https://github.com/rtk-ai/icm/commit/60f7acd89d90f851d3e558c4b1b8aa2f63abddf5))
+* **store:** hierarchical database path resolution with per-project support ([#450](https://github.com/rtk-ai/icm/issues/450)) ([1db45d2](https://github.com/rtk-ai/icm/commit/1db45d26ebfb2b965050a91d9733a99bf2de0243))
+
+
+### Bug Fixes
+
+* **cli:** file extract-pending facts under each row's project ([#454](https://github.com/rtk-ai/icm/issues/454)) ([dfbe322](https://github.com/rtk-ai/icm/commit/dfbe32217af7a0e88196a4c68784268f257d6cd3))
+* **embeddings:** pin onnxruntime 1.29.0 for the load-dynamic build ([4994731](https://github.com/rtk-ai/icm/commit/499473134e51fb6736eadce6ed6efab8d884c06d))
+* **init:** document memoir commands in CLAUDE.md instruction block ([#435](https://github.com/rtk-ai/icm/issues/435)) ([cf9c265](https://github.com/rtk-ai/icm/commit/cf9c265637544dd928ba3770eca3d02d79e341a2))
+* **init:** replace hand-rolled PATH lookup with the which crate ([#455](https://github.com/rtk-ai/icm/issues/455)) ([64d97ba](https://github.com/rtk-ai/icm/commit/64d97ba75d3c6a6968798043ca7503f8f0fbb5d0))
+* **recall:** CLI recall starves under a topic/project/keyword filter ([5f24e03](https://github.com/rtk-ai/icm/commit/5f24e03a904fb8111ff583ac726e25cbd22d8fbd))
+* **store,recall:** dedup data loss, FTS AND-&gt;OR, topic starvation, e5-large default ([71aad95](https://github.com/rtk-ai/icm/commit/71aad95dfbca63b569ffcb97d312ddf0d3fdceba))
+* **store:** stop dedup merge from silently overwriting distinct memories ([95dfd5f](https://github.com/rtk-ai/icm/commit/95dfd5f3dbfa82cbc070f2d7aa1a05c8dd281e10))
+
+## [0.10.63](https://github.com/rtk-ai/icm/compare/icm-v0.10.62...icm-v0.10.63) (2026-08-26)
+
+
+### Bug Fixes
+
+* **export:** restore fails for non-default embedding dimensions ([#440](https://github.com/rtk-ai/icm/issues/440)) ([c523ca4](https://github.com/rtk-ai/icm/commit/c523ca4c989391c8d8f2d883527f5a76a73de52a))
+
+## [0.10.62](https://github.com/rtk-ai/icm/compare/icm-v0.10.61...icm-v0.10.62) (2026-08-26)
+
+
+### Features
+
+* **backup:** SQLite Online Backup API, auto-backup, icm export/import ([#431](https://github.com/rtk-ai/icm/issues/431)) ([7c1769e](https://github.com/rtk-ai/icm/commit/7c1769e31e751b263ada0a1494e532868bee7251))
+* **init:** install OpenCode skills natively with YAML frontmatter ([#429](https://github.com/rtk-ai/icm/issues/429)) ([d1f70ae](https://github.com/rtk-ai/icm/commit/d1f70ae69442d4ce26b7f233aa8226a89b76ce05))
+
+
+### Bug Fixes
+
+* honor disabled extraction in PostToolUse hook ([#427](https://github.com/rtk-ai/icm/issues/427)) ([2623aa4](https://github.com/rtk-ai/icm/commit/2623aa44a70a6b3b3ff699fca561d32dc97b7e6f))
+
+## [0.10.61](https://github.com/rtk-ai/icm/compare/icm-v0.10.60...icm-v0.10.61) (2026-07-28)
+
+
+### Features
+
+* **feedback:** add semantic search fallback (icm_feedback_search) ([#404](https://github.com/rtk-ai/icm/issues/404)) ([ca5af46](https://github.com/rtk-ai/icm/commit/ca5af46a64c3e10834278b53f75b59fc3f2dcdf2))
+
+
+### Bug Fixes
+
+* **consolidate:** attach embeddings to the merged memory, CLI + MCP ([#400](https://github.com/rtk-ai/icm/issues/400)) ([dc8fc4b](https://github.com/rtk-ai/icm/commit/dc8fc4b41c648bc9c38b4b2bea46fd18dc002307))
+* **http-api:** attach an embedding to /consolidate's merged memory ([#402](https://github.com/rtk-ai/icm/issues/402)) ([bd9de1a](https://github.com/rtk-ai/icm/commit/bd9de1a4fc509554e086a19be06113c1a9e7cd5f))
+* **tui:** attach an embedding to the consolidate action's merged memory ([#403](https://github.com/rtk-ai/icm/issues/403)) ([cc4f46d](https://github.com/rtk-ai/icm/commit/cc4f46d96426b947bd40cbe3fa839603fa8fef04))
+
+## [0.10.60](https://github.com/rtk-ai/icm/compare/icm-v0.10.59...icm-v0.10.60) (2026-07-27)
+
+
+### Features
+
+* **embeddings:** Windows onnxruntime download + dll pre-flight ([#345](https://github.com/rtk-ai/icm/issues/345)) ([#351](https://github.com/rtk-ai/icm/issues/351)) ([f9d3745](https://github.com/rtk-ai/icm/commit/f9d37456625036ca7e321b540924fa675da98a3f))
+
+
+### Bug Fixes
+
+* **cli:** compare versions numerically and report rollback failures accurately in icm upgrade ([#386](https://github.com/rtk-ai/icm/issues/386)) ([c1003a3](https://github.com/rtk-ai/icm/commit/c1003a3d3fc8b63a1f80b591ac5d3d3d4ab3e443))
+* **cli:** flatten embedded newlines in list/recall/briefing output ([#379](https://github.com/rtk-ai/icm/issues/379)) ([087441d](https://github.com/rtk-ai/icm/commit/087441db1fc5803bbe504f91f99e9bd3496a3ac1))
+* **cli:** harden upgrade binary write and import directory walk ([#377](https://github.com/rtk-ai/icm/issues/377)) ([10f7ef8](https://github.com/rtk-ai/icm/commit/10f7ef8b1d04372d4e32b47b24b6645b12db3126))
+* **cli:** warn when an explicitly-set ICM_CONFIG path does not exist ([#388](https://github.com/rtk-ai/icm/issues/388)) ([1018123](https://github.com/rtk-ai/icm/commit/10181237244d7de44f8e5b4118aa451c22babb01))
+* **cli:** write config/backup/manifest files atomically ([#381](https://github.com/rtk-ai/icm/issues/381)) ([0e4947b](https://github.com/rtk-ai/icm/commit/0e4947bbb84ddee412d4f8b2cf2366b4b27484e9))
+* **cloud:** percent-encode the `since` query parameter ([#382](https://github.com/rtk-ai/icm/issues/382)) ([fd96e72](https://github.com/rtk-ai/icm/commit/fd96e72ab324f124db5f787a68bc744f8388c26d))
+* **cloud:** stop pull from destroying local data, close OAuth CSRF + TOCTOU + cleartext gaps ([#362](https://github.com/rtk-ai/icm/issues/362)) ([4c34d13](https://github.com/rtk-ai/icm/commit/4c34d139ce0e9b67ce13e771aff00996ab73ee3b))
+* **embeddings:** don't follow a pre-existing symlink when writing the downloaded onnxruntime library ([#389](https://github.com/rtk-ai/icm/issues/389)) ([7282272](https://github.com/rtk-ai/icm/commit/72822726fad643457dc98ea322c7bf32315a8eba))
+* **extract-pending:** fall back to fastembed on LLM runtime failure too ([#395](https://github.com/rtk-ai/icm/issues/395)) ([3bd8faa](https://github.com/rtk-ai/icm/commit/3bd8faa84ea266c16b3808b3907d59edcbb5a3e1))
+* **extract:** attach the embedder's vector to extracted facts ([#394](https://github.com/rtk-ai/icm/issues/394)) ([625d630](https://github.com/rtk-ai/icm/commit/625d630747862530ab457ca71842c959b2c8cc94))
+* **extract:** bound entity/fact extraction cost, fix classify_fact substring matches ([#383](https://github.com/rtk-ai/icm/issues/383)) ([81ff9b1](https://github.com/rtk-ai/icm/commit/81ff9b17f4de248ae2697e02cd4199c30c9f8bd4))
+* **extract:** flatten embedded newlines in recall_context, fix false trust-boundary claim ([#361](https://github.com/rtk-ai/icm/issues/361)) ([58724d0](https://github.com/rtk-ai/icm/commit/58724d079488653b4dda5661b27b2388e329dacc))
+* **extract:** harden the semantic scorer against dimension mismatch and non-finite similarity ([#385](https://github.com/rtk-ai/icm/issues/385)) ([d96c93a](https://github.com/rtk-ai/icm/commit/d96c93a230177ec71f3a941d8fec5a4cdc39ca86))
+* **extract:** word-boundary keyword matching, cap consolidation prompt input, strip embedding from JSON recall ([#367](https://github.com/rtk-ai/icm/issues/367)) ([352d069](https://github.com/rtk-ai/icm/commit/352d069e22a4b271ef64718a5ccc0d15a263236b))
+* **hooks:** cap inline extraction input size ([#380](https://github.com/rtk-ai/icm/issues/380)) ([e850646](https://github.com/rtk-ai/icm/commit/e850646bbb8184454d97ffae82bbed9f0eafd290))
+* **http-api:** recover from a poisoned store mutex instead of dying permanently ([#374](https://github.com/rtk-ai/icm/issues/374)) ([dd57873](https://github.com/rtk-ai/icm/commit/dd578730556e0303b89a8af2361d0a63c8973060))
+* **http:** refuse non-loopback bind without a token, constant-time auth compares ([#360](https://github.com/rtk-ai/icm/issues/360)) ([9087a53](https://github.com/rtk-ai/icm/commit/9087a53d2096e9a9f2c563fe2ca15a2acf0d6b51))
+* **import:** use the semantic multilingual scorer when an embedder is available ([#391](https://github.com/rtk-ai/icm/issues/391)) ([283c37b](https://github.com/rtk-ai/icm/commit/283c37b8d2df1bc5f336440cbe332ab5123ae2f2))
+* **learn:** dedupe dependency names, block workspace-member path traversal ([#369](https://github.com/rtk-ai/icm/issues/369)) ([dfbbe98](https://github.com/rtk-ai/icm/commit/dfbbe98fc69592fc8dd47bf6920e7e383850f256))
+* **mcp:** keep stdout protocol-pure, cap stdin during read, share project detection ([#355](https://github.com/rtk-ai/icm/issues/355)) ([69ef05b](https://github.com/rtk-ai/icm/commit/69ef05bffb4ac5d127c3bbbc5c142d3832c3b562))
+* **memoir:** escape LIKE wildcards, cap refine definition, escape DOT export ([#370](https://github.com/rtk-ai/icm/issues/370)) ([4bbe55c](https://github.com/rtk-ai/icm/commit/4bbe55cc2b2d5df2c11d29bd4874899e6d0ad06e))
+* **recall:** un-invert BM25 scoring, fix dedup + importance downgrade, fix MCP filter-after-limit ([#363](https://github.com/rtk-ai/icm/issues/363)) ([833a8d8](https://github.com/rtk-ai/icm/commit/833a8d862c2925a5aa0073de8b4c17c174991580))
+* **store:** clean up dangling related_ids on consolidate too, all 3 backends ([#393](https://github.com/rtk-ai/icm/issues/393)) ([f90ea45](https://github.com/rtk-ai/icm/commit/f90ea453d68198d32463ede043daf006b03d4e79))
+* **summarizer:** fix subprocess pipe-deadlock in CLI-shelling providers ([#375](https://github.com/rtk-ai/icm/issues/375)) ([51b6ac4](https://github.com/rtk-ai/icm/commit/51b6ac4a36a133044913775d3e8018b582b5e31d))
+* **tui:** clamp overlay rects to the frame, restore terminal on panic and early error ([#364](https://github.com/rtk-ai/icm/issues/364)) ([35ceb10](https://github.com/rtk-ai/icm/commit/35ceb10122cafd5e9cfda2ea14a73f6234d7d481))
+* **tui:** stop showing stale/wrong data after actions and navigation ([#373](https://github.com/rtk-ai/icm/issues/373)) ([2f84687](https://github.com/rtk-ai/icm/commit/2f84687ec5e978ee3c60e83f2526c49e42763ea4))
+* **uninstall:** don't silently skip the --purge-data safety check ([#378](https://github.com/rtk-ai/icm/issues/378)) ([36064ff](https://github.com/rtk-ai/icm/commit/36064ff47b77cd72f41a017e7c666009f2c51940))
+* **uninstall:** flag ambiguous markdown blocks instead of guessing, use hardened hook matcher ([#366](https://github.com/rtk-ai/icm/issues/366)) ([992040c](https://github.com/rtk-ai/icm/commit/992040c05866e1365d6a79085a0d551f779a33cc))
+* **web:** block CSRF on decay/prune/consolidate, fix credentials TOCTOU ([#372](https://github.com/rtk-ai/icm/issues/372)) ([17f7aa9](https://github.com/rtk-ai/icm/commit/17f7aa9c0acfd20a50630b0b658fce77712b99fc))
+* **web:** recover from a poisoned store mutex instead of cascading panics ([#357](https://github.com/rtk-ai/icm/issues/357)) ([8f913a9](https://github.com/rtk-ai/icm/commit/8f913a9a01d2718146cc61b2086b9b74df250b38))
+
+## [0.10.59](https://github.com/rtk-ai/icm/compare/icm-v0.10.58...icm-v0.10.59) (2026-07-25)
+
+
+### Features
+
+* **embeddings:** add load-dynamic ort variant for homebrew-core builds ([#345](https://github.com/rtk-ai/icm/issues/345)) ([#346](https://github.com/rtk-ai/icm/issues/346)) ([fe2fdcb](https://github.com/rtk-ai/icm/commit/fe2fdcbf4c8c77e742d8d5ae7786e698aeb4288c))
+* **embeddings:** first-launch opt-in onnxruntime download for load-dynamic build ([#345](https://github.com/rtk-ai/icm/issues/345)) ([#348](https://github.com/rtk-ai/icm/issues/348)) ([2b1d6e7](https://github.com/rtk-ai/icm/commit/2b1d6e7e387636cc6c6c5af93d5063e2cd563e96))
+
+## [0.10.58](https://github.com/rtk-ai/icm/compare/icm-v0.10.57...icm-v0.10.58) (2026-07-24)
+
+
+### Features
+
+* **consolidate:** add `icm consolidate-all` for batch/cron rollups ([#179](https://github.com/rtk-ai/icm/issues/179)) ([b9b4d21](https://github.com/rtk-ai/icm/commit/b9b4d212a3e5ec55579d33c827c1d26c5297ce66))
+* **consolidate:** add `icm consolidate-all` for batch/cron rollups ([#179](https://github.com/rtk-ai/icm/issues/179)) ([6d7858c](https://github.com/rtk-ai/icm/commit/6d7858c021c3ab411905841b2495ca49a890cb49))
+* **hooks:** add `icm hook disable` ([#268](https://github.com/rtk-ai/icm/issues/268)) ([9c8c802](https://github.com/rtk-ai/icm/commit/9c8c80228f614fa0656b8e2b16e7770dd5cffa38))
+* **hooks:** add `icm hook disable` to remove ICM hooks ([#268](https://github.com/rtk-ai/icm/issues/268)) ([1c0c35f](https://github.com/rtk-ai/icm/commit/1c0c35f8209b97ea04f70a21597a16576aae9960))
+* **hooks:** note reformatting/comment-drop in hook disable output ([098d54a](https://github.com/rtk-ai/icm/commit/098d54a1ff85d79f2a538f702a535137c7956e1f))
+* **store:** `icm repair` + database integrity in `icm doctor` ([#313](https://github.com/rtk-ai/icm/issues/313)) ([48a1512](https://github.com/rtk-ai/icm/commit/48a15126ff9291e0d12cf7bd4c5a1817cf41d289))
+* **store:** icm repair + database integrity in icm doctor ([#313](https://github.com/rtk-ai/icm/issues/313)) ([ab80b04](https://github.com/rtk-ai/icm/commit/ab80b04d476a91c68290477cfec8baf23385543a))
+* **wake-up:** LLM-summarized briefing, cached + loaded at session start ([#165](https://github.com/rtk-ai/icm/issues/165)) ([f48fd7e](https://github.com/rtk-ai/icm/commit/f48fd7e3f81daf82c08911e31b2905f8087a78fc))
+* **wake-up:** LLM-summarized briefing, cached and loaded at session start ([#165](https://github.com/rtk-ai/icm/issues/165)) ([ba17fcb](https://github.com/rtk-ai/icm/commit/ba17fcb84b4c126614b798e2be13111e45e8422b))
+
+
+### Bug Fixes
+
+* **consolidate:** guard consolidate-all against lexical-by-default and threshold 0 ([67dd838](https://github.com/rtk-ai/icm/commit/67dd838db5d559a8f17e954ad86c0ad4fbdb0b17))
+* **hooks:** harden ICM-hook detection + cap hook stdin (security review) ([c5e43b2](https://github.com/rtk-ai/icm/commit/c5e43b23699bb232174eb40a379501360b261fc2))
+* **hooks:** harden ICM-hook detection + cap hook stdin (security review) ([e551c27](https://github.com/rtk-ai/icm/commit/e551c27814df67a74dd3520357faa1367b6160ee))
+* **hooks:** stop SessionEnd from spawning a self-sustaining claude -p loop ([#322](https://github.com/rtk-ai/icm/issues/322)) ([b2bb71d](https://github.com/rtk-ai/icm/commit/b2bb71d4a36786677f451aed3c1f2ab0e61b1a61))
+* **hooks:** stop SessionEnd self-sustaining `claude -p` spawn loop ([#322](https://github.com/rtk-ai/icm/issues/322)) ([e24961f](https://github.com/rtk-ai/icm/commit/e24961f323d9b8ec94cddb8cbacda3a6c5eded72))
+* **mcp:** honor auto_consolidate config on MCP store path ([#318](https://github.com/rtk-ai/icm/issues/318)) ([fea20f9](https://github.com/rtk-ai/icm/commit/fea20f91e3ac1cffb19eb742b98a1ebf44f3e8d2))
+* **mcp:** honor auto_consolidate config on the MCP store path ([#318](https://github.com/rtk-ai/icm/issues/318)) ([1accc36](https://github.com/rtk-ai/icm/commit/1accc36675d68ce28c33e4c409e528600408a640))
+* **recall:** keyword-OR fallback when FTS AND-match misses natural-language queries ([bd3a0f1](https://github.com/rtk-ai/icm/commit/bd3a0f187cb5020f6ea57a58fca2b3e309796226))
+* **recall:** keyword-OR fallback when FTS AND-match misses natural-language queries ([c54ffbe](https://github.com/rtk-ai/icm/commit/c54ffbe14a30a6591a25e738db978c33e5713add))
+* **recall:** rank keyword-fallback candidates by relevance, add cross-project coverage ([b934509](https://github.com/rtk-ai/icm/commit/b934509c9a8081c3a37ac3389eeb2227de3182ca))
+* **store:** detect FTS index/content desync (rank=1) + backup robustness ([#313](https://github.com/rtk-ai/icm/issues/313)) ([d16f3c1](https://github.com/rtk-ai/icm/commit/d16f3c171c0e3e44c1cfacdd211ee2c98edda8df))
+* **store:** make `icm doctor` and `repair --dry-run` truly read-only ([#313](https://github.com/rtk-ai/icm/issues/313)) ([af2cbc3](https://github.com/rtk-ai/icm/commit/af2cbc34938515bbd54e123d1065bd84e194302f))
+* **store:** make icm doctor and repair --dry-run truly read-only ([#313](https://github.com/rtk-ai/icm/issues/313)) ([bdc955a](https://github.com/rtk-ai/icm/commit/bdc955a0cefe1cf7e5354d70ca78238b3524abda))
+* **wake-up:** don't let a stale briefing cache mask an empty store ([#165](https://github.com/rtk-ai/icm/issues/165)) ([8bf702c](https://github.com/rtk-ai/icm/commit/8bf702c6f996e86356728e753c654a1d5199683e))
+
 ## [0.10.57](https://github.com/rtk-ai/icm/compare/icm-v0.10.56...icm-v0.10.57) (2026-06-24)
 
 

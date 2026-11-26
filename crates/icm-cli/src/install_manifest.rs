@@ -8,7 +8,7 @@
 //!
 //! Path: `<icm-data-dir>/install-manifest.json`
 //! - Linux/WSL: `~/.local/share/icm/install-manifest.json`
-//! - macOS:     `~/Library/Application Support/icm/install-manifest.json`
+//! - macOS:     `~/Library/Application Support/dev.icm.icm/install-manifest.json`
 //! - Windows:   `%APPDATA%\icm\icm\data\install-manifest.json`
 //!
 //! Schema is versioned (`schema_version` field) so future migrations
@@ -64,8 +64,13 @@ pub(crate) enum EntryKind {
     JsonHooks,
     /// JSON file with Copilot's `bash` field hooks.
     JsonCopilotHooks,
-    /// TOML file (Codex `config.toml`) with `[mcp_servers.icm]`.
+    /// TOML file (Codex `config.toml`) with `[mcp_servers.icm]`, or
+    /// (Mistral Vibe `config.toml`) an `[[mcp_servers]]` entry named
+    /// `icm`.
     TomlMcpServer,
+    /// TOML file (Mistral Vibe `hooks.toml`) with `[[hooks]]` entries
+    /// whose `command` invokes the icm binary.
+    TomlHooks,
     /// YAML file (Continue.dev) with a `- name: icm` block appended.
     YamlContinue,
     /// Markdown file with an `<!-- icm:start --> ... <!-- icm:end -->`
@@ -119,7 +124,7 @@ impl InstallManifest {
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)
+        crate::uninstall::atomic_write(path, json.as_bytes())
             .with_context(|| format!("cannot write manifest {}", path.display()))?;
         Ok(())
     }
@@ -182,10 +187,19 @@ pub(crate) fn default_manifest_path() -> PathBuf {
 
 fn sha256_of(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut f, &mut hasher)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    // sha2 0.11 hashers no longer implement io::Write: feed it by chunks.
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(icm_core::to_hex(&hasher.finalize()))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` UTC. Manifest is JSON so colons are fine

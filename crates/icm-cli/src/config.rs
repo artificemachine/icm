@@ -2,10 +2,44 @@
 //!
 //! Lookup order:
 //! 1. `$ICM_CONFIG` environment variable
-//! 2. `~/.config/icm/config.toml`
+//! 2. The platform config dir (`ProjectDirs("dev","icm","icm")`):
+//!    - Linux:   `~/.config/icm/config.toml`
+//!    - macOS:   `~/Library/Application Support/dev.icm.icm/config.toml`
+//!    - Windows: `%APPDATA%\icm\icm\config\config.toml`
 //! 3. Built-in defaults (everything is optional)
+//!
+//! (`icm config` prints the active path — the old header claimed
+//! `~/.config/icm/` everywhere, which is wrong on macOS/Windows.)
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Write `content` to `path` with owner-only (0600) permissions from creation,
+/// not as a follow-up `set_permissions` call — that ordering would leave a
+/// window (created with the process umask, often world-readable) where a
+/// crash between the two calls leaves the file durably readable by other
+/// local users.
+///
+/// Only used by the `web` feature's dashboard password file, which is off
+/// by default — hence the cfg gate (a default build has no caller).
+#[cfg(feature = "web")]
+pub(crate) fn write_secret_file(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, content)?;
+
+    Ok(())
+}
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -23,6 +57,7 @@ pub struct Config {
     pub consolidate: ConsolidateConfig,
     pub mcp: McpConfig,
     pub web: WebConfig,
+    pub http: HttpConfig,
     pub cloud: CloudConfig,
     pub archive: ArchiveConfig,
 }
@@ -33,6 +68,37 @@ pub struct Config {
 pub struct StoreConfig {
     /// SQLite database path. Default: platform-specific data dir.
     pub path: Option<String>,
+    /// Automatic backup settings.
+    pub backup: BackupConfig,
+}
+
+/// Automatic backup settings (issue: preventive backups for multi-agent setups).
+///
+/// Backups use the SQLite Online Backup API — safe with concurrent writers.
+/// Only applies to the SQLite backend; ignored for Postgres / OpenSearch.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Enable automatic backups on store open.
+    pub enabled: bool,
+    /// Run a backup if the last one is older than this many days.
+    pub interval_days: u32,
+    /// Maximum number of `.backup-*` files to keep; oldest are pruned first.
+    pub keep_backups: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            // POW-6: Default to enabled — ICM is designed for multi-agent
+            // setups where a corrupt or accidentally deleted DB cannot be
+            // recovered without a backup. New users get protection out of the
+            // box without having to read the documentation first.
+            enabled: true,
+            interval_days: 7,
+            keep_backups: 5,
+        }
+    }
 }
 
 /// Memory decay and pruning settings.
@@ -43,6 +109,12 @@ pub struct MemoryConfig {
     pub decay_rate: f32,
     pub prune_threshold: f32,
     /// Enable automatic consolidation when a topic exceeds the threshold.
+    ///
+    /// Off by default, and lossy by design when no LLM summarizer is
+    /// configured: the rollup keeps the summaries of the 3 heaviest
+    /// memories and replaces every non-`critical` memory it read with it —
+    /// the content of the others is gone. With `[consolidate.summarizer]`
+    /// set to a provider, the topic is queued for an LLM summary instead.
     pub auto_consolidate_enabled: bool,
     /// Number of entries in a topic before auto-consolidation triggers.
     pub auto_consolidate_threshold: usize,
@@ -62,7 +134,17 @@ impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            model: "intfloat/multilingual-e5-base".into(),
+            // Single source of truth: `icm_core::fastembed_embedder`'s
+            // `DEFAULT_MODEL`. This used to be a separately hardcoded
+            // string here — the two drifted (this one kept pointing at
+            // multilingual-e5-base after icm-core's default moved to
+            // bge-m3), so a real `icm store`/`icm recall` run never picked
+            // up the change. `--no-embeddings`-only builds don't compile
+            // in that constant, so fall back to the same literal it holds.
+            #[cfg(feature = "embeddings")]
+            model: icm_core::DEFAULT_EMBEDDING_MODEL.into(),
+            #[cfg(not(feature = "embeddings"))]
+            model: "BAAI/bge-m3".into(),
         }
     }
 }
@@ -80,6 +162,15 @@ pub struct ExtractionConfig {
     pub extract_every: usize,
     /// Store raw text as fallback when no facts are extracted.
     pub store_raw: bool,
+    /// On each prompt, run the keyword pass (no LLM) over what the agent
+    /// wrote since the previous prompt, in a detached process. Off by
+    /// default: it loads the embedding model once per prompt, in the
+    /// background, and stores more memories.
+    pub each_prompt: bool,
+    /// Characters of that text examined, the most recent kept.
+    pub each_prompt_chars: usize,
+    /// LLM extraction from the conversation itself (`[extraction.conversation]`).
+    pub conversation: ConversationExtractionConfig,
     /// LLM-backed extraction provider. When set to anything other than
     /// `none`, hooks switch to the **fast async path**: tool output is
     /// stored verbatim into a `pending_extractions` queue (~50ms / fire,
@@ -87,20 +178,88 @@ pub struct ExtractionConfig {
     /// the configured LLM CLI. See `icm extract-pending` and the
     /// SessionEnd async trigger.
     ///
-    /// Defaults to `auto`: ICM detects an installed LLM CLI and uses the
-    /// async queue path. With no CLI installed, `extract-pending` drains
-    /// via a batched fastembed pass. Set `provider = "none"` explicitly
+    /// Defaults to `auto`: hooks use the async queue path, and the drain
+    /// hands it to the CLI of the agent that fired the hook (Claude Code,
+    /// Codex, Gemini). Under any other agent, or with that CLI missing,
+    /// `extract-pending` drains via a batched fastembed pass. Set `provider = "none"` explicitly
     /// to force the legacy per-fire inline fastembed behavior.
     pub summarizer: SummarizerConfig,
 }
 
-/// Context recall/injection settings (Layer 2).
+/// `[extraction.conversation]`: LLM extraction from what the user and the
+/// agent wrote, not only from tool output. Every switch is off by default:
+/// each one adds provider calls (one per excerpt). Needs an extraction
+/// summarizer other than `none`.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct ConversationExtractionConfig {
+    /// At compaction (PreCompact) and session end (SessionEnd), queue the
+    /// conversation not yet extracted (#518). Off: compaction runs the
+    /// keyword pass over the transcript, as before.
+    pub enabled: bool,
+    /// Also queue it during the session, from the prompt hook, as soon as a
+    /// full excerpt is written (#519), instead of waiting for compaction.
+    pub in_session: bool,
+    /// Characters per excerpt: one provider call each.
+    pub excerpt_chars: usize,
+    /// Excerpts queued per hook fire, the most recent kept.
+    pub max_excerpts_per_fire: usize,
+    /// Per-message caps, in characters.
+    pub user_chars: usize,
+    pub assistant_chars: usize,
+    pub tool_chars: usize,
+}
+
+impl Default for ConversationExtractionConfig {
+    fn default() -> Self {
+        let limits = crate::conversation::Limits::default();
+        Self {
+            enabled: false,
+            in_session: false,
+            excerpt_chars: limits.excerpt_chars,
+            max_excerpts_per_fire: limits.max_excerpts_per_fire,
+            user_chars: limits.user_chars,
+            assistant_chars: limits.assistant_chars,
+            tool_chars: limits.tool_chars,
+        }
+    }
+}
+
+impl ConversationExtractionConfig {
+    /// The rendering and cut sizes; a 0 is read as 1.
+    pub fn limits(&self) -> crate::conversation::Limits {
+        crate::conversation::Limits {
+            excerpt_chars: self.excerpt_chars.max(1),
+            max_excerpts_per_fire: self.max_excerpts_per_fire.max(1),
+            user_chars: self.user_chars.max(1),
+            assistant_chars: self.assistant_chars.max(1),
+            tool_chars: self.tool_chars.max(1),
+        }
+    }
+}
+
+/// Context recall/injection settings (Layer 2): the memories the
+/// UserPromptSubmit hook injects on each prompt.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct RecallConfig {
+    /// `false` stops the injection; the hook still archives the prompt and
+    /// queues conversation excerpts.
     pub enabled: bool,
     /// Maximum memories to inject.
     pub limit: usize,
+    /// Base URL of a running `icm serve --http` (e.g. `http://127.0.0.1:7777`).
+    /// When set, the hook asks it first: the server keeps the embedding model
+    /// loaded, so the recall is hybrid (keywords and meaning) at no model-load
+    /// cost. No answer within `server_timeout_ms`, an error or no memory: the
+    /// hook falls back to its own keyword recall. Empty: off.
+    pub server_url: String,
+    /// Environment variable holding the server's `--token`, if it has one.
+    pub server_token_env: String,
+    /// Maximum memories to inject from the server.
+    pub server_limit: usize,
+    /// How long the hook waits for the server, in milliseconds.
+    pub server_timeout_ms: u64,
 }
 
 /// Wake-up pack settings (SessionStart hook).
@@ -169,7 +328,11 @@ impl ArchiveConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct SummarizerConfig {
-    /// auto | claude | codex | gemini | ollama | none
+    /// auto | claude | codex | gemini | ollama | anthropic | openai | google | none
+    ///
+    /// `claude` / `codex` / `gemini` shell out to the CLI you are already
+    /// logged into. `anthropic` / `openai` / `google` call the vendor's API
+    /// with a key from the environment, and are never picked by `auto`.
     pub provider: String,
     /// Empty = provider's cheap default (haiku, gemini-flash, etc.)
     pub model: String,
@@ -177,6 +340,20 @@ pub struct SummarizerConfig {
     pub max_tokens: usize,
     /// Per-call timeout in seconds. CLI shellouts can be slow on first run.
     pub timeout_secs: u64,
+    /// API-key providers only: NAME of the environment variable holding the
+    /// key. Empty = the provider's conventional one (`ANTHROPIC_API_KEY`,
+    /// `OPENAI_API_KEY`, `GEMINI_API_KEY`) when talking to the vendor's own
+    /// host, and no key at all for any other `base_url`. There is
+    /// deliberately no field for the key itself — it never belongs in this
+    /// file.
+    pub api_key_env: String,
+    /// API-key providers only: endpoint override. Empty = the vendor's own.
+    /// With `provider = "openai"` this reaches any OpenAI-compatible server
+    /// (OpenRouter, Mistral, Groq, vLLM, LM Studio, …).
+    pub base_url: String,
+    /// `anthropic` only: workspace id sent as `anthropic-workspace-id`,
+    /// required by API keys that are not scoped to a single workspace.
+    pub workspace_id: String,
 }
 
 impl Default for SummarizerConfig {
@@ -186,6 +363,20 @@ impl Default for SummarizerConfig {
             model: String::new(),
             max_tokens: 400,
             timeout_secs: 60,
+            api_key_env: String::new(),
+            base_url: String::new(),
+            workspace_id: String::new(),
+        }
+    }
+}
+
+impl SummarizerConfig {
+    /// The subset of this section the API-key providers read.
+    pub fn api_options(&self) -> crate::summarizer::ApiOptions {
+        crate::summarizer::ApiOptions {
+            api_key_env: self.api_key_env.clone(),
+            base_url: self.base_url.clone(),
+            workspace_id: self.workspace_id.clone(),
         }
     }
 }
@@ -222,6 +413,74 @@ impl Default for WebConfig {
             port: 8420,
             username: "admin".into(),
             password: String::new(),
+        }
+    }
+}
+
+/// `icm serve --http` settings.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// File holding the bearer token (first line), when neither `--token`
+    /// nor `$ICM_HTTP_TOKEN` gives one. Keeps it out of `ps` and history.
+    pub token_file: String,
+    /// Serve `POST /mcp` (all MCP tools). Off leaves only the REST routes.
+    pub mcp: bool,
+    /// A request (body read and handler included) answers 408 after this.
+    pub request_timeout_secs: u64,
+    /// A connection that has not sent its request headers by then is closed.
+    pub header_timeout_secs: u64,
+    /// Requests handled at once; more get 503 instead of queuing.
+    pub max_concurrent: usize,
+    pub tls: TlsConfig,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            token_file: String::new(),
+            mcp: true,
+            request_timeout_secs: 60,
+            header_timeout_secs: 10,
+            max_concurrent: 32,
+            tls: TlsConfig::default(),
+        }
+    }
+}
+
+/// `[http.tls]`: serve `icm serve --http` over HTTPS (off by default).
+///
+/// The certificate comes from `cert` + `key` when both are set (a CA-issued
+/// or wildcard certificate); otherwise from `cert.pem` + `key.pem` in `dir`
+/// (default: `<data dir>/tls`), generated there self-signed for `names`
+/// the first time when `self_signed` is on.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// Serve HTTPS (`icm serve --http ... --tls` does the same).
+    pub enabled: bool,
+    /// PEM certificate chain.
+    pub cert: String,
+    /// PEM private key.
+    pub key: String,
+    /// Directory holding `cert.pem` and `key.pem`. Empty: `<data dir>/tls`.
+    pub dir: String,
+    /// Generate a self-signed certificate in `dir` when it holds none.
+    pub self_signed: bool,
+    /// Extra host names and IP addresses of the generated certificate
+    /// (`localhost`, `127.0.0.1` and `::1` are always in).
+    pub names: Vec<String>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cert: String::new(),
+            key: String::new(),
+            dir: String::new(),
+            self_signed: true,
+            names: Vec::new(),
         }
     }
 }
@@ -270,11 +529,19 @@ impl Default for ExtractionConfig {
             max_facts: 20,
             extract_every: 3,
             store_raw: true,
+            each_prompt: false,
+            each_prompt_chars: 65_536,
+            conversation: ConversationExtractionConfig::default(),
             // Default = auto: detect an installed LLM CLI and route
             // extraction through the #219 async queue (~50ms hooks, no
             // fastembed load). `extract-pending` falls back to a batched
             // fastembed drain when no CLI is found. Shipping `none` here
             // left every default install on the heavy inline path (#239).
+            // The self-sustaining spawn loop this path used to enable (#322)
+            // is now blocked three ways: the summarizer's `claude -p` runs
+            // isolated (`--setting-sources "" --strict-mcp-config`), carries
+            // `ICM_WORKER=1` so any hook it fires no-ops, and the worker
+            // holds a `flock` singleton.
             summarizer: SummarizerConfig {
                 provider: "auto".into(),
                 ..SummarizerConfig::default()
@@ -287,7 +554,14 @@ impl Default for RecallConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            limit: 15,
+            // What the hook always injected before it read this setting.
+            limit: 5,
+            server_url: String::new(),
+            server_token_env: String::new(),
+            // Measured on 100 questions over 14 real sessions: hybrid recall
+            // of 10 memories answered about 6 more than keyword recall of 5.
+            server_limit: 10,
+            server_timeout_ms: 800,
         }
     }
 }
@@ -303,27 +577,55 @@ impl Default for McpConfig {
 }
 
 /// Load config from disk. Returns defaults if no config file exists.
+///
+/// Audit finding: an explicitly-set `$ICM_CONFIG` pointing at a
+/// nonexistent path (typo, moved file) used to fall back to defaults with
+/// no signal anywhere except the separate, rarely-invoked `icm config
+/// show` — every other command just silently ran on stock defaults,
+/// ignoring the user's intended config. Warn on stderr in that specific
+/// case; the auto-resolved default path not existing yet (fresh install)
+/// stays silent, since that's the expected common case.
 pub fn load_config() -> Result<Config> {
-    let path = config_path();
-
-    if let Some(p) = &path {
-        if p.exists() {
-            let content =
-                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            let config: Config =
-                toml::from_str(&content).with_context(|| format!("parsing {}", p.display()))?;
-            return Ok(config);
-        }
+    let (config, warning) = load_config_from(resolved_config_path())?;
+    if let Some(w) = warning {
+        eprintln!("warning: {w}");
     }
-
-    Ok(Config::default())
+    Ok(config)
 }
 
-/// Resolve the config file path (cross-platform via `directories`).
-fn config_path() -> Option<PathBuf> {
+/// Core of [`load_config`], taking the resolved path directly and
+/// returning any warning as data instead of printing it directly — keeps
+/// this testable without mutating the real process environment or
+/// capturing stderr.
+fn load_config_from(resolved: Option<(PathBuf, bool)>) -> Result<(Config, Option<String>)> {
+    let Some((path, explicit)) = resolved else {
+        return Ok((Config::default(), None));
+    };
+
+    if !path.exists() {
+        let warning = explicit.then(|| {
+            format!(
+                "$ICM_CONFIG={} does not exist — using default configuration",
+                path.display()
+            )
+        });
+        return Ok((Config::default(), warning));
+    }
+
+    let content =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let config: Config =
+        toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((config, None))
+}
+
+/// Resolve the config file path (cross-platform via `directories`), along
+/// with whether it was explicitly requested via `$ICM_CONFIG` (as opposed
+/// to auto-resolved from the platform's default config dir).
+fn resolved_config_path() -> Option<(PathBuf, bool)> {
     // 1. Environment variable
     if let Ok(p) = std::env::var("ICM_CONFIG") {
-        return Some(PathBuf::from(p));
+        return Some((PathBuf::from(p), true));
     }
 
     // 2. Platform-specific config dir:
@@ -331,7 +633,87 @@ fn config_path() -> Option<PathBuf> {
     //    Linux:   ~/.config/icm/config.toml  (XDG_CONFIG_HOME)
     //    Windows: C:\Users\<user>\AppData\Roaming\icm\icm\config\config.toml
     directories::ProjectDirs::from("dev", "icm", "icm")
-        .map(|dirs| dirs.config_dir().join("config.toml"))
+        .map(|dirs| (dirs.config_dir().join("config.toml"), false))
+}
+
+/// Resolve the config file path only (for `icm config show`, which just
+/// wants the path, not the explicit/default distinction).
+fn config_path() -> Option<PathBuf> {
+    resolved_config_path().map(|(p, _)| p)
+}
+
+/// Persist `icm init --db X` / `--no-embeddings` into the config file, so
+/// the hooks and the MCP server `init` registers (which run without those
+/// flags) use them too. Without this, both were silently ignored after init.
+/// Returns what was done, for `init` to print.
+pub fn persist_init_overrides(db: Option<&Path>, no_embeddings: bool) -> Result<Vec<String>> {
+    let Some(path) = config_path() else {
+        return Ok(vec![
+            "no config path resolved: --db / --no-embeddings not persisted".into(),
+        ]);
+    };
+    persist_init_overrides_at(&path, db, no_embeddings)
+}
+
+fn persist_init_overrides_at(
+    path: &Path,
+    db: Option<&Path>,
+    no_embeddings: bool,
+) -> Result<Vec<String>> {
+    let content = if path.exists() {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        String::new()
+    };
+    let current: toml::Table =
+        toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
+
+    let mut wanted: Vec<(&str, &str, toml::Value)> = Vec::new();
+    if let Some(db) = db {
+        wanted.push((
+            "store",
+            "path",
+            toml::Value::String(db.display().to_string()),
+        ));
+    }
+    if no_embeddings {
+        wanted.push(("embeddings", "enabled", toml::Value::Boolean(false)));
+    }
+
+    // Rewriting the file through `toml` would drop the user's comments, so
+    // only whole missing sections are appended; a key to change inside an
+    // existing section is left to the user, with the exact line to set.
+    let mut appended = String::new();
+    let mut notes = Vec::new();
+    for (section, key, value) in wanted {
+        match current.get(section).and_then(|s| s.as_table()) {
+            Some(table) if table.get(key) == Some(&value) => {}
+            Some(_) => notes.push(format!(
+                "set `{key} = {value}` under [{section}] in {} (not changed automatically)",
+                path.display()
+            )),
+            None => {
+                appended.push_str(&format!("\n[{section}]\n{key} = {value}\n"));
+                notes.push(format!(
+                    "[{section}] {key} = {value} written to {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    if !appended.is_empty() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let mut new_content = content;
+        if !new_content.is_empty() && !new_content.ends_with('\n') {
+            new_content.push('\n');
+        }
+        new_content.push_str(&appended);
+        std::fs::write(path, new_content).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(notes)
 }
 
 /// Show the active config path (for `icm config show`).
@@ -348,11 +730,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn init_overrides_create_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.toml");
+        let notes = persist_init_overrides_at(&path, Some(Path::new("/tmp/x.db")), true).unwrap();
+        assert_eq!(notes.len(), 2);
+        let (cfg, _) = load_config_from(Some((path, true))).unwrap();
+        assert_eq!(cfg.store.path.as_deref(), Some("/tmp/x.db"));
+        assert!(!cfg.embeddings.enabled);
+    }
+
+    #[test]
+    fn init_overrides_keep_existing_sections_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# mine\n[store]\npath = \"/old.db\"\n";
+        std::fs::write(&path, original).unwrap();
+
+        let notes = persist_init_overrides_at(&path, Some(Path::new("/new.db")), true).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with(original), "rewrote the file: {content}");
+        assert!(content.contains("[embeddings]\nenabled = false"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("not changed automatically"))
+        );
+
+        // Same values again: nothing to do, nothing appended.
+        let again = persist_init_overrides_at(&path, None, true).unwrap();
+        assert!(again.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    /// Conversation extraction (#518, #519) is opt-in: by default the
+    /// hooks behave as before it.
+    #[test]
+    fn each_prompt_extraction_is_off_by_default() {
+        let extraction = &Config::default().extraction;
+        assert!(!extraction.each_prompt);
+        assert_eq!(extraction.each_prompt_chars, 65_536);
+        let config: Config =
+            toml::from_str("[extraction]\neach_prompt = true\neach_prompt_chars = 1000\n").unwrap();
+        assert!(config.extraction.each_prompt);
+        assert_eq!(config.extraction.each_prompt_chars, 1000);
+    }
+
+    #[test]
+    fn conversation_extraction_is_off_by_default() {
+        let conv = &Config::default().extraction.conversation;
+        assert!(!conv.enabled && !conv.in_session);
+        assert_eq!(conv.limits(), crate::conversation::Limits::default());
+        let config: Config = toml::from_str(
+            "[extraction.conversation]\nenabled = true\nin_session = true\nassistant_chars = 8000\n",
+        )
+        .unwrap();
+        let conv = &config.extraction.conversation;
+        assert!(conv.enabled && conv.in_session);
+        assert_eq!(conv.limits().assistant_chars, 8000);
+        assert_eq!(conv.limits().user_chars, crate::conversation::USER_CHARS);
+    }
+
+    #[test]
     fn test_default_config() {
         let config = Config::default();
         assert!(config.extraction.enabled);
         assert_eq!(config.memory.decay_rate, 0.95);
-        assert_eq!(config.recall.limit, 15);
+        assert_eq!(config.recall.limit, 5);
         assert!(config.mcp.compact);
     }
 
@@ -401,5 +845,121 @@ instructions = "Custom instructions here"
         assert!(!config.extraction.store_raw);
         assert_eq!(config.recall.limit, 20);
         assert!(config.mcp.instructions.is_some());
+    }
+
+    /// Audit regression: an explicitly-set `$ICM_CONFIG` pointing at a
+    /// nonexistent path must surface a warning — silently falling back to
+    /// defaults with no signal meant every other command just ran on
+    /// stock config, ignoring the user's intended settings.
+    #[test]
+    fn load_config_from_warns_when_explicit_path_is_missing() {
+        let missing = PathBuf::from("/no/such/icm-config-dir/config.toml");
+        let (config, warning) = load_config_from(Some((missing.clone(), true))).unwrap();
+        assert_eq!(config.recall.limit, Config::default().recall.limit);
+        let warning = warning.expect("an explicit missing path must produce a warning");
+        assert!(warning.contains(&missing.display().to_string()));
+    }
+
+    /// The auto-resolved default path not existing yet (fresh install) is
+    /// the expected common case — no warning.
+    #[test]
+    fn load_config_from_is_silent_when_default_path_is_missing() {
+        let missing = PathBuf::from("/no/such/icm-config-dir/config.toml");
+        let (config, warning) = load_config_from(Some((missing, false))).unwrap();
+        assert_eq!(config.recall.limit, Config::default().recall.limit);
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn load_config_from_reads_real_file_when_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[recall]\nlimit = 42\n").unwrap();
+        let (config, warning) = load_config_from(Some((path, true))).unwrap();
+        assert_eq!(config.recall.limit, 42);
+        assert!(warning.is_none());
+    }
+
+    /// A config written before the API-key providers existed must load
+    /// exactly as it did: same values, and the new fields at their inert
+    /// defaults (no key variable override, no endpoint override).
+    #[test]
+    fn summarizer_config_without_new_fields_reads_as_before() {
+        let legacy = r#"
+[consolidate.summarizer]
+provider = "claude"
+model = "claude-haiku-4-5"
+max_tokens = 300
+timeout_secs = 90
+
+[extraction.summarizer]
+provider = "ollama"
+model = "qwen3:8b"
+"#;
+        let config: Config = toml::from_str(legacy).unwrap();
+        let c = &config.consolidate.summarizer;
+        assert_eq!(c.provider, "claude");
+        assert_eq!(c.model, "claude-haiku-4-5");
+        assert_eq!(c.max_tokens, 300);
+        assert_eq!(c.timeout_secs, 90);
+        assert_eq!(c.api_key_env, "");
+        assert_eq!(c.base_url, "");
+        assert_eq!(c.workspace_id, "");
+        let e = &config.extraction.summarizer;
+        assert_eq!(e.provider, "ollama");
+        assert_eq!(e.model, "qwen3:8b");
+        assert_eq!(e.max_tokens, 400);
+        assert_eq!(e.timeout_secs, 60);
+        assert_eq!(e.api_key_env, "");
+        assert_eq!(e.base_url, "");
+
+        // No file at all: the shipped defaults are unchanged too — nothing
+        // defaults to a provider that spends an API key.
+        let defaults = Config::default();
+        assert_eq!(defaults.consolidate.summarizer.provider, "none");
+        assert_eq!(defaults.extraction.summarizer.provider, "auto");
+        for s in [
+            &defaults.consolidate.summarizer,
+            &defaults.extraction.summarizer,
+        ] {
+            assert_eq!(s.model, "");
+            assert_eq!(s.max_tokens, 400);
+            assert_eq!(s.timeout_secs, 60);
+            assert_eq!(s.api_key_env, "");
+            assert_eq!(s.base_url, "");
+        }
+    }
+
+    #[test]
+    fn summarizer_config_reads_api_key_provider_fields() {
+        let toml_str = r#"
+[consolidate.summarizer]
+provider = "openai"
+model = "mistral-small-latest"
+api_key_env = "MISTRAL_API_KEY"
+base_url = "https://api.mistral.ai/v1"
+
+[extraction.summarizer]
+provider = "anthropic"
+workspace_id = "wrkspc_01AbCdEf"
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let c = &config.consolidate.summarizer;
+        assert_eq!(c.provider, "openai");
+        let opts = c.api_options();
+        assert_eq!(opts.api_key_env, "MISTRAL_API_KEY");
+        assert_eq!(opts.base_url, "https://api.mistral.ai/v1");
+        assert_eq!(opts.workspace_id, "");
+        // Each section carries its own options.
+        let e = config.extraction.summarizer.api_options();
+        assert_eq!(e.api_key_env, "");
+        assert_eq!(e.workspace_id, "wrkspc_01AbCdEf");
+    }
+
+    #[test]
+    fn load_config_from_none_returns_defaults() {
+        let (config, warning) = load_config_from(None).unwrap();
+        assert_eq!(config.recall.limit, Config::default().recall.limit);
+        assert!(warning.is_none());
     }
 }

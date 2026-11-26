@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use icm_core::{IcmError, IcmResult};
 
@@ -14,7 +14,59 @@ fn fts_table_exists(conn: &Connection, name: &str) -> Result<bool, IcmError> {
     .map_err(db_err)
 }
 
-fn create_vec_table(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
+/// Run an `ALTER TABLE ... ADD COLUMN`, treating "duplicate column name"
+/// as success. The callers check for the column first, but two processes
+/// opening the same database can both see it missing and both issue the
+/// `ALTER`; the loser must not fail the whole open (seen as
+/// "duplicate column name: embedding" with 10 concurrent first opens).
+fn add_column_if_missing(conn: &Connection, alter_sql: &str) -> Result<(), IcmError> {
+    match conn.execute_batch(alter_sql) {
+        Ok(()) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(db_err(e)),
+    }
+}
+
+/// Dimension the existing `vec_memories` index was created with, read from
+/// its own DDL (`embedding float[N]`). This is the authoritative value:
+/// `icm_metadata.embedding_dims` can be missing (legacy DBs) or stale.
+/// `None` when the table does not exist or its DDL cannot be parsed.
+fn vec_table_dims(conn: &Connection) -> Option<usize> {
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_memories'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let after = sql.split("float[").nth(1)?;
+    after.split(']').next()?.trim().parse().ok()
+}
+
+/// True when the database records which embedding model its index belongs
+/// to. Such an index is never recreated on open, even while it is empty:
+/// an `icm embed --migrate` in flight has just emptied it and is about to
+/// refill it, and a process started with another configuration would
+/// otherwise swap the index out from under the migration.
+fn embedding_model_is_recorded(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM icm_metadata WHERE key = ?1)",
+        [icm_core::embedding_policy::META_EMBEDDING_MODEL],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn has_any_embedding(conn: &Connection) -> Result<bool, IcmError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE embedding IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(db_err)
+}
+
+pub(crate) fn create_vec_table(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
     if !(64..=4096).contains(&embedding_dims) {
         return Err(IcmError::Config(format!(
             "embedding_dims must be between 64 and 4096, got {embedding_dims}"
@@ -44,7 +96,99 @@ fn init_db(conn: &Connection) -> Result<(), IcmError> {
     init_db_with_dims(conn, icm_core::DEFAULT_EMBEDDING_DIMS)
 }
 
+/// Version of the schema that [`init_db_with_dims`] produces, stamped into
+/// `PRAGMA user_version` once every migration below has run.
+///
+/// Bump it whenever `migrate_schema` gains or changes a step — a new
+/// table, column, index, trigger, or a one-shot data fix-up. A database
+/// already stamped with the current value is opened WITHOUT re-running
+/// the migrations, so a step added without a bump never reaches existing
+/// databases. `schema_fingerprint_is_paired_with_schema_version` fails
+/// when the schema objects change and this constant does not.
+pub(crate) const SCHEMA_VERSION: i64 = 1;
+
+/// True when the database already carries the schema this binary would
+/// produce, so the migrations can be skipped. Reads only.
+///
+/// Why this exists: every migration step needs SQLite's write lock (five
+/// `BEGIN IMMEDIATE` blocks, a dedup `DELETE`, the dim-drift `UPDATE`).
+/// Running them on every open made each process — including pure readers
+/// such as `icm topics` or a recall — queue behind whichever process held
+/// the write lock, then give up with "database is locked". Measured with
+/// one writer holding the lock: a raw SQLite read answered in 0.01s (WAL
+/// lets readers through) while `icm topics` failed after 52s. Several
+/// agent sessions sharing one database hit this constantly.
+///
+/// Any doubt — unreadable version, missing metadata, another embedding
+/// dimension, a BLOB left at a stale dimension (issue #200) — returns
+/// `false` and falls back to the full, self-healing migration path.
+fn schema_is_current(conn: &Connection, embedding_dims: usize) -> bool {
+    let version: Option<i64> = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .ok();
+    if version != Some(SCHEMA_VERSION) {
+        return false;
+    }
+    let stored_dims: Option<usize> = conn
+        .query_row(
+            "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let Some(stored_dims) = stored_dims else {
+        return false;
+    };
+    if !(64..=4096).contains(&stored_dims) {
+        // Corrupt metadata: let the migration path repair it from the index.
+        return false;
+    }
+    if stored_dims != embedding_dims {
+        // The index is at another dimension. With vectors present, or a
+        // recorded embedding model, the migration deliberately leaves
+        // everything in place (see `migrate_schema`), so there is nothing
+        // to run. Otherwise it must recreate the index at the requested
+        // dimension.
+        match has_any_embedding(conn) {
+            Ok(true) => {}
+            Ok(false) if embedding_model_is_recorded(conn) => {}
+            _ => return false,
+        }
+    }
+    let dim_bytes = (stored_dims * 4) as i64;
+    let drifted: Option<bool> = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories \
+             WHERE embedding IS NOT NULL AND length(embedding) != ?1)",
+            [dim_bytes],
+            |row| row.get(0),
+        )
+        .ok();
+    drifted == Some(false)
+}
+
 pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
+    if schema_is_current(conn, embedding_dims) {
+        return Ok(());
+    }
+    // A database stamped by a NEWER binary: leave its schema and its stamp
+    // alone. Re-running this binary's migrations and writing the older
+    // stamp back would make two versions alternating on one database
+    // re-migrate (and take the write lock) on every single open, each
+    // undoing the other's stamp.
+    let version: Option<i64> = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .ok();
+    if version.is_some_and(|v| v > SCHEMA_VERSION) {
+        return Ok(());
+    }
+    migrate_schema(conn, embedding_dims)?;
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        .map_err(db_err)
+}
+
+fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS memories (
@@ -135,18 +279,67 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
             return Err(db_err(e));
         }
     }
-    // Ensure the partial unique index exists even on DBs that ran an old
-    // CREATE TABLE (which had no summary_hash column to index against).
+    // Migration: the index used to be `(LOWER(topic), summary_hash)`, but
+    // `summary_hash` already encodes the topic via Rust's Unicode-correct
+    // `to_lowercase()`, while SQLite's built-in `LOWER()` is ASCII-only
+    // (doesn't fold 'É' → 'é') — the composite key let two rows with an
+    // identical `summary_hash` coexist whenever their topic's SQL-LOWER()
+    // forms differed (e.g. "Décisions" vs "DÉCISIONS"), defeating dedup
+    // for accented topics (audit finding). `summary_hash` alone is
+    // sufficient. `CREATE INDEX IF NOT EXISTS` would silently keep the old
+    // definition on an already-migrated DB (same index name), so drop it
+    // first if it still has the old column list.
+    let old_index_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_memories_topic_hash'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if let Some(sql) = old_index_sql
+        && sql.contains("LOWER(topic)")
+    {
+        conn.execute_batch("DROP INDEX idx_memories_topic_hash;")
+            .map_err(db_err)?;
+    }
+    // Audit finding: any DB that hit the accented-topic dedup bug the old
+    // composite index let through (see comment above) already has two or
+    // more rows sharing one non-null `summary_hash`. `CREATE UNIQUE INDEX`
+    // below would then fail outright with a UNIQUE constraint error,
+    // propagating up through `init_db_with_dims` and bricking exactly the
+    // DBs this fix was meant to repair. Deduplicate first — keep the
+    // earliest-inserted row per `summary_hash` group (lowest rowid), drop
+    // the rest. A no-op (empty scan) on any DB that never hit the bug.
+    conn.execute_batch(
+        "DELETE FROM memories
+            WHERE summary_hash IS NOT NULL
+              AND rowid NOT IN (
+                SELECT MIN(rowid) FROM memories
+                WHERE summary_hash IS NOT NULL
+                GROUP BY summary_hash
+              );",
+    )
+    .map_err(db_err)?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_topic_hash
-            ON memories(LOWER(topic), summary_hash) WHERE summary_hash IS NOT NULL;",
+            ON memories(summary_hash) WHERE summary_hash IS NOT NULL;",
     )
     .map_err(db_err)?;
 
-    // Check if FTS table already exists (memories)
-    if !fts_table_exists(conn, "memories_fts")? {
-        conn.execute_batch(
-            "
+    // Check if FTS table already exists (memories). Atomic via BEGIN
+    // IMMEDIATE: a plain check-then-create from Rust is a TOCTOU race —
+    // two processes opening the same brand-new DB concurrently can both
+    // see "missing" and both try to create it; the loser gets a hard
+    // "table already exists" error or a broken FTS5 vtable ("vtable
+    // constructor failed"), found via real concurrent testing. Acquiring
+    // the write lock before re-checking makes the loser's re-check
+    // correctly see the winner's already-committed table and no-op.
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let memories_fts_init: Result<(), IcmError> = (|| {
+        if !fts_table_exists(conn, "memories_fts")? {
+            conn.execute_batch(
+                "
             CREATE VIRTUAL TABLE memories_fts USING fts5(
                 id,
                 topic,
@@ -173,14 +366,26 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
                 VALUES (new.rowid, new.id, new.topic, new.summary, new.keywords);
             END;
             ",
-        )
-        .map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    })();
+    match memories_fts_init {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err)?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
     }
 
-    // Check if concepts FTS table already exists
-    if !fts_table_exists(conn, "concepts_fts")? {
-        conn.execute_batch(
-            "
+    // Check if concepts FTS table already exists. Same TOCTOU race as
+    // memories_fts above (BEGIN IMMEDIATE fix) — see its comment.
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let concepts_fts_init: Result<(), IcmError> = (|| {
+        if !fts_table_exists(conn, "concepts_fts")? {
+            conn.execute_batch(
+                "
             CREATE VIRTUAL TABLE concepts_fts USING fts5(
                 id,
                 name,
@@ -207,8 +412,17 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
                 VALUES (new.rowid, new.id, new.name, new.definition, new.labels);
             END;
             ",
-        )
-        .map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    })();
+    match concepts_fts_init {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err)?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
     }
 
     // Metadata key-value table for internal state (e.g. last_decay_at)
@@ -232,17 +446,32 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
             reason TEXT,
             source TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
-            applied_count INTEGER DEFAULT 0
+            applied_count INTEGER DEFAULT 0,
+            embedding BLOB
         );
         CREATE INDEX IF NOT EXISTS idx_feedback_topic ON feedback(topic);
         ",
     )
     .map_err(db_err)?;
 
-    // Feedback FTS table
-    if !fts_table_exists(conn, "feedback_fts")? {
-        conn.execute_batch(
-            "
+    // Migration: add `embedding` to `feedback` for existing DBs that
+    // predate feedback search's semantic fallback (manual-testing finding
+    // — see Feedback::embedding's doc comment). Must run after the table
+    // above exists, unlike the memories/summary_hash migration higher up.
+    if let Err(e) = conn.execute("ALTER TABLE feedback ADD COLUMN embedding BLOB", []) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column name") {
+            return Err(db_err(e));
+        }
+    }
+
+    // Feedback FTS table. Same TOCTOU race as memories_fts above (BEGIN
+    // IMMEDIATE fix) — see its comment.
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let feedback_fts_init: Result<(), IcmError> = (|| {
+        if !fts_table_exists(conn, "feedback_fts")? {
+            conn.execute_batch(
+                "
             CREATE VIRTUAL TABLE feedback_fts USING fts5(
                 id, topic, context, predicted, corrected, reason,
                 content='feedback', content_rowid='rowid'
@@ -265,8 +494,17 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
                 VALUES (new.rowid, new.id, new.topic, new.context, new.predicted, new.corrected, new.reason);
             END;
             ",
-        )
-        .map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    })();
+    match feedback_fts_init {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err)?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
     }
 
     // Structured facts (issue #273): one row per `(entity, key,
@@ -338,6 +576,26 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
         CREATE INDEX IF NOT EXISTS idx_pending_extractions_captured
             ON pending_extractions(captured_at);
 
+        -- Async-consolidation queue (issue #179). When
+        -- `[consolidate.summarizer].provider` is set to anything other
+        -- than `none`, the auto-consolidate path enqueues a job here
+        -- instead of running the LLM inline on the hot store path. A
+        -- worker (`icm consolidate-pending` or the SessionEnd async
+        -- fork) drains it. Rows keep their terminal status (done/failed)
+        -- instead of being deleted, so `icm consolidate-jobs` can show
+        -- history and a failed job can be retried.
+        CREATE TABLE IF NOT EXISTS pending_consolidations (
+            id TEXT PRIMARY KEY,
+            topic TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            error TEXT,
+            created_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_consolidations_status
+            ON pending_consolidations(status, created_at);
+
         -- Structured hook telemetry. Every `icm hook <event>` invocation
         -- records one row so users can audit what fired, how long it took,
         -- what its outcome was, and whether the async extraction path was
@@ -387,10 +645,14 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
     )
     .map_err(db_err)?;
 
-    // FTS5 over messages.content (+ role/tool_name so 'role:tool' style filters work)
-    if !fts_table_exists(conn, "messages_fts")? {
-        conn.execute_batch(
-            "
+    // FTS5 over messages.content (+ role/tool_name so 'role:tool' style
+    // filters work). Same TOCTOU race as memories_fts above (BEGIN
+    // IMMEDIATE fix) — see its comment.
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let messages_fts_init: Result<(), IcmError> = (|| {
+        if !fts_table_exists(conn, "messages_fts")? {
+            conn.execute_batch(
+                "
             CREATE VIRTUAL TABLE messages_fts USING fts5(
                 id UNINDEXED,
                 session_id UNINDEXED,
@@ -418,8 +680,17 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
                 VALUES (new.rowid, new.id, new.session_id, new.role, new.content, COALESCE(new.tool_name, ''));
             END;
             ",
-        )
-        .map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    })();
+    match messages_fts_init {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err)?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
     }
 
     // Migration: add updated_at column if missing (existing DBs pre-0.3.1)
@@ -429,11 +700,9 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
         .map_err(db_err)?;
 
     if !has_updated_at {
-        conn.execute_batch(
-            "ALTER TABLE memories ADD COLUMN updated_at TEXT;
-             UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL;",
-        )
-        .map_err(db_err)?;
+        add_column_if_missing(conn, "ALTER TABLE memories ADD COLUMN updated_at TEXT")?;
+        conn.execute_batch("UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL;")
+            .map_err(db_err)?;
     }
 
     // Migration: add embedding column if missing (existing DBs)
@@ -443,8 +712,7 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
         .map_err(db_err)?;
 
     if !has_embedding {
-        conn.execute_batch("ALTER TABLE memories ADD COLUMN embedding BLOB")
-            .map_err(db_err)?;
+        add_column_if_missing(conn, "ALTER TABLE memories ADD COLUMN embedding BLOB")?;
     }
 
     // Migration: scope FTS UPDATE trigger to indexed columns only (fixes #44).
@@ -452,58 +720,123 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
     // which churned the FTS index and could create ghost entries.
     migrate_fts_update_trigger(conn)?;
 
-    // sqlite-vec virtual table for vector search (dimension-aware)
-    let vec_exists: bool = conn
-        .query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='vec_memories'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(db_err)?;
-
-    if vec_exists {
-        // Check if stored dims differ from requested dims — if so, recreate
-        let stored_dims: Option<String> = conn
+    // sqlite-vec virtual table for vector search (dimension-aware). The
+    // existence check + first-time create is the same TOCTOU race as the
+    // FTS5 tables above (BEGIN IMMEDIATE fix) — see memories_fts's
+    // comment. The already-exists + dims-mismatch-recreate branch below
+    // is unaffected: it has its own transaction and only runs when the
+    // table demonstrably existed before this connection opened it.
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let vec_create_result: Result<bool, IcmError> = (|| {
+        let exists: bool = conn
             .query_row(
-                "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='vec_memories'",
                 [],
                 |row| row.get(0),
             )
-            .ok();
-        let stored: usize = stored_dims
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(icm_core::DEFAULT_EMBEDDING_DIMS);
-        if stored != embedding_dims {
-            // Model changed — drop vec table and clear embeddings.
-            // Wrap the swap in a transaction so a partial failure cannot
-            // leave the DB with metadata at the new dim while the legacy
-            // BLOBs in `memories.embedding` still hold the old dim — that
-            // drift triggers `Dimension mismatch` errors in auto-link
-            // back-refs (issue #200).
-            let tx = conn.unchecked_transaction().map_err(db_err)?;
-            tx.execute_batch("DROP TABLE IF EXISTS vec_memories")
-                .map_err(db_err)?;
-            tx.execute("UPDATE memories SET embedding = NULL", [])
-                .map_err(db_err)?;
-            create_vec_table(&tx, embedding_dims)?;
-            tx.commit().map_err(db_err)?;
+            .map_err(db_err)?;
+        if !exists {
+            create_vec_table(conn, embedding_dims)?;
         }
-    } else {
-        create_vec_table(conn, embedding_dims)?;
+        Ok(exists)
+    })();
+    let vec_exists = match vec_create_result {
+        Ok(existed_before) => {
+            conn.execute_batch("COMMIT;").map_err(db_err)?;
+            existed_before
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    };
+
+    // Dimension the vector index actually has. Read from the table's own
+    // DDL first: the metadata row is missing on legacy DBs, and assuming a
+    // default there used to make a matching index look mismatched.
+    let stored_meta = || -> Option<usize> {
+        conn.query_row(
+            "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse().ok())
+    };
+    if vec_exists {
+        let table_dims = vec_table_dims(conn).or_else(stored_meta);
+        if table_dims != Some(embedding_dims) {
+            // Decide and act under the write lock: checking "no vector"
+            // and dropping the index in two steps let another process
+            // commit its first vector in between, which the DROP then
+            // destroyed.
+            conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+            let recreated: Result<bool, IcmError> = (|| {
+                if has_any_embedding(conn)? || embedding_model_is_recorded(conn) {
+                    return Ok(false);
+                }
+                // No vector to lose and no model claiming the index:
+                // recreate it at the requested dimension, metadata
+                // included (issue #200).
+                conn.execute_batch("DROP TABLE IF EXISTS vec_memories")
+                    .map_err(db_err)?;
+                create_vec_table(conn, embedding_dims)?;
+                Ok(true)
+            })();
+            match recreated {
+                Ok(true) => conn.execute_batch("COMMIT;").map_err(db_err)?,
+                Ok(false) => {
+                    conn.execute_batch("COMMIT;").map_err(db_err)?;
+                    // The database holds vectors from another embedding
+                    // model. Opening it must never destroy them: this
+                    // branch used to DROP the index and NULL every
+                    // `memories.embedding`, so a changed default model
+                    // (768 -> 1024 dims between two releases), or two
+                    // binaries with different defaults alternating on one
+                    // database, silently wiped the vectors on every open —
+                    // measured on a real database: 94.8% of memories left
+                    // without one. Keep the index and the BLOBs as they
+                    // are; the caller sees the stored dimension through
+                    // `icm_metadata.embedding_dims` and picks a matching
+                    // model or keyword-only search. Re-embedding under a
+                    // new model is an explicit action
+                    // (`reset_vector_index`).
+                    tracing::warn!(
+                        stored = ?table_dims,
+                        requested = embedding_dims,
+                        "embedding dimension differs from the database; existing vectors kept"
+                    );
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // The index is the source of truth for the dimension; keep the
+    // metadata row describing it. Missing on legacy databases, and stale
+    // after some historical upgrades: without this repair such a database
+    // never looks "current" and re-runs every migration on every open.
+    let effective_dims = vec_table_dims(conn).unwrap_or(embedding_dims);
+    if stored_meta() != Some(effective_dims) {
+        conn.execute(
+            "INSERT OR REPLACE INTO icm_metadata (key, value) VALUES ('embedding_dims', ?1)",
+            [&effective_dims.to_string()],
+        )
+        .map_err(db_err)?;
     }
 
     // Defensive dim-drift sweep (issue #200).
     //
-    // If a previous migration partially failed, or the user upgraded across
-    // versions in a way that flipped `icm_metadata.embedding_dims` without
-    // clearing the BLOBs, `memories.embedding` may still hold rows at the
-    // old dim. The sqlite-vec INSERT in auto-link back-refs (`store.rs`)
-    // then rejects every neighbour update with "Dimension mismatch".
-    //
-    // This sweep is cheap (O(n) on rows that have a non-null embedding,
-    // single UPDATE), idempotent, and self-healing: after one open the DB
-    // is consistent regardless of how it got into the bad state.
-    let dim_bytes = (embedding_dims * 4) as i64;
+    // A BLOB whose length disagrees with the vector index cannot be
+    // inserted into it: the sqlite-vec INSERT in auto-link back-refs then
+    // rejects every neighbour update with "Dimension mismatch". Clear
+    // those. The comparison is against the dimension of the index itself,
+    // not the requested one — comparing to the requested dimension would
+    // wipe the very vectors the branch above just decided to keep.
+    let dim_bytes = (effective_dims * 4) as i64;
     conn.execute(
         "UPDATE memories SET embedding = NULL \
          WHERE embedding IS NOT NULL AND length(embedding) != ?1",
@@ -566,6 +899,63 @@ mod tests {
         init_db(&conn).unwrap();
         // Second call should be idempotent
         init_db(&conn).unwrap();
+    }
+
+    /// Manual-testing finding: 10 real `icm` processes opening the same
+    /// brand-new (not-yet-created) DB file concurrently reproducibly hung
+    /// (several past 60s) or errored ("table memories_fts already exists",
+    /// "vtable constructor failed: memories_fts", "database is locked") —
+    /// and **zero** of the 10 stores actually succeeded. Root cause: each
+    /// FTS5/vec0 virtual table used a plain "check sqlite_master, then
+    /// CREATE" from Rust — a TOCTOU race, since `CREATE VIRTUAL TABLE` has
+    /// no `IF NOT EXISTS` guard here. Reproduced at the unit level with
+    /// real OS threads, each opening its own `Connection` (in-memory DBs
+    /// don't share state across connections, so this needs a real file) to
+    /// the same fresh path and racing `init_db`.
+    #[test]
+    fn concurrent_first_open_of_a_fresh_db_never_races_schema_creation() {
+        ensure_vec_init();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.db");
+
+        // Exercise the real production entry point end to end (PRAGMA
+        // ordering + BEGIN IMMEDIATE schema wrapping + the retry-on-
+        // transient-error safety net), not a hand-rolled approximation.
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || -> Result<(), IcmError> {
+                    crate::store::SqliteStore::with_dims(&path, icm_core::DEFAULT_EMBEDDING_DIMS)
+                        .map(|_| ())
+                })
+            })
+            .collect();
+
+        let mut failures = Vec::new();
+        for h in handles {
+            if let Err(e) = h.join().unwrap() {
+                failures.push(e.to_string());
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "concurrent first-open must never fail: {failures:?}"
+        );
+
+        // The schema must be fully, correctly formed afterward.
+        let conn = Connection::open(&path).unwrap();
+        for table in [
+            "memories_fts",
+            "concepts_fts",
+            "feedback_fts",
+            "messages_fts",
+            "vec_memories",
+        ] {
+            assert!(
+                fts_table_exists(&conn, table).unwrap(),
+                "{table} must exist after concurrent init"
+            );
+        }
     }
 
     /// Simulates upgrading a pre-0.10.43 database (no `summary_hash`
@@ -658,6 +1048,132 @@ mod tests {
         init_db(&conn).expect("re-running migration must be a no-op");
     }
 
+    /// Audit regression: a DB created under the old schema has the index as
+    /// `(LOWER(topic), summary_hash)`. `CREATE INDEX IF NOT EXISTS` alone
+    /// would silently keep that old (buggy, ASCII-only LOWER) definition
+    /// forever since the index NAME already exists — the migration must
+    /// detect and replace it.
+    #[test]
+    fn test_migration_replaces_old_composite_topic_hash_index() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).expect("fresh init must succeed");
+
+        // Force the DB back to the OLD index definition, as if it had been
+        // created before this fix.
+        conn.execute_batch("DROP INDEX idx_memories_topic_hash;")
+            .unwrap();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX idx_memories_topic_hash
+                ON memories(LOWER(topic), summary_hash) WHERE summary_hash IS NOT NULL;",
+        )
+        .unwrap();
+        // A database that old predates the schema-version stamp.
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+
+        // Re-running init_db must detect and replace the old definition.
+        init_db(&conn).expect("migration must succeed");
+
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_memories_topic_hash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !sql.contains("LOWER(topic)"),
+            "old composite index definition must be replaced, got: {sql}"
+        );
+    }
+
+    /// Audit regression: a DB that hit the accented-topic dedup bug (the old
+    /// composite `(LOWER(topic), summary_hash)` index let two rows share one
+    /// `summary_hash` whenever their topics' SQL-LOWER() forms differed)
+    /// already has duplicate `summary_hash` rows on disk. `CREATE UNIQUE
+    /// INDEX idx_memories_topic_hash ON memories(summary_hash)` must not
+    /// simply fail on that pre-existing duplicate — it must deduplicate
+    /// first, or the fix for the accented-dedup bug bricks exactly the DBs
+    /// it was meant to repair.
+    #[test]
+    fn test_migration_dedupes_existing_duplicate_summary_hash_before_unique_index() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).expect("fresh init must succeed");
+
+        // Force the DB back to the OLD composite index, as if created
+        // before the accented-dedup fix.
+        conn.execute_batch("DROP INDEX idx_memories_topic_hash;")
+            .unwrap();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX idx_memories_topic_hash
+                ON memories(LOWER(topic), summary_hash) WHERE summary_hash IS NOT NULL;",
+        )
+        .unwrap();
+        // A database that old predates the schema-version stamp.
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+
+        // Two rows whose topics differ only by the accented-letter casing
+        // SQLite's ASCII-only LOWER() doesn't fold (LOWER("Décisions") =
+        // "décisions" but LOWER("DÉCISIONS") = "dÉcisions" — the 'É' stays
+        // uppercase) — so the old composite index treats them as distinct,
+        // even though they share the SAME summary_hash (Rust's
+        // Unicode-correct to_lowercase() folds both to "décisions").
+        conn.execute(
+            "INSERT INTO memories \
+             (id, created_at, last_accessed, topic, summary, importance, source_type, summary_hash) \
+             VALUES ('older-row', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                     'Décisions', 'we picked postgres', 'medium', 'manual', 'dup-hash-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories \
+             (id, created_at, last_accessed, topic, summary, importance, source_type, summary_hash) \
+             VALUES ('newer-row', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z', \
+                     'DÉCISIONS', 'we picked postgres', 'medium', 'manual', 'dup-hash-1')",
+            [],
+        )
+        .unwrap();
+
+        // Re-running init_db must NOT error out — it must dedupe first.
+        init_db(&conn).expect("migration must survive pre-existing duplicate summary_hash rows");
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE summary_hash = 'dup-hash-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "exactly one duplicate row must survive");
+
+        let surviving_id: String = conn
+            .query_row(
+                "SELECT id FROM memories WHERE summary_hash = 'dup-hash-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            surviving_id, "older-row",
+            "the earliest-inserted duplicate should survive, not be arbitrarily chosen"
+        );
+
+        // The new unique index must be in place and enforced going forward.
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_memories_topic_hash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !sql.contains("LOWER(topic)"),
+            "must be on the new definition: {sql}"
+        );
+    }
+
     #[test]
     fn test_embedding_dims_too_small() {
         ensure_vec_init();
@@ -740,25 +1256,88 @@ mod tests {
         .unwrap()
     }
 
-    /// Issue #200: switching the embedding model (e.g. 768d → 384d) must
-    /// clear the legacy embedding BLOBs, otherwise auto-link back-refs
-    /// fail with "Dimension mismatch" on every subsequent store.
+    /// Opening a database with another embedding dimension must not
+    /// destroy the vectors it holds. This used to NULL every blob and drop
+    /// the index (the `768 -> 1024` default-model change between releases
+    /// wiped real databases on first open).
     #[test]
-    fn test_dim_change_clears_legacy_blobs() {
+    fn test_dim_change_keeps_existing_vectors() {
         ensure_vec_init();
         let conn = Connection::open_in_memory().unwrap();
         init_db_with_dims(&conn, 768).unwrap();
         insert_raw_memory_with_blob_dim(&conn, "old-768", 768);
-        assert_eq!(embedding_byte_len(&conn, "old-768"), Some(768 * 4));
 
-        // Switch to a smaller-dim model — the migration branch must run.
-        init_db_with_dims(&conn, 384).unwrap();
+        init_db_with_dims(&conn, 1024).unwrap();
 
-        // Legacy blob must be cleared (not just the metadata flipped).
         assert_eq!(
             embedding_byte_len(&conn, "old-768"),
+            Some(768 * 4),
+            "a dimension change must keep existing vectors"
+        );
+        assert_eq!(vec_table_dims(&conn), Some(768), "index must be kept");
+        let stored: String = conn
+            .query_row(
+                "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "768", "metadata must keep describing the index");
+
+        // Settled state: later opens at either dimension change nothing
+        // and need no migration.
+        assert!(schema_is_current(&conn, 1024));
+        init_db_with_dims(&conn, 1024).unwrap();
+        init_db_with_dims(&conn, 768).unwrap();
+        assert_eq!(embedding_byte_len(&conn, "old-768"), Some(768 * 4));
+    }
+
+    /// Legacy databases have a vector index but no `embedding_dims`
+    /// metadata row. The dimension must come from the index itself, not
+    /// from a default: assuming one made a matching index look mismatched.
+    #[test]
+    fn test_missing_dims_metadata_is_read_from_the_index() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_dims(&conn, 768).unwrap();
+        insert_raw_memory_with_blob_dim(&conn, "old-768", 768);
+        conn.execute_batch(
+            "DELETE FROM icm_metadata WHERE key = 'embedding_dims';
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+
+        init_db_with_dims(&conn, 1024).unwrap();
+
+        assert_eq!(embedding_byte_len(&conn, "old-768"), Some(768 * 4));
+        let stored: String = conn
+            .query_row(
+                "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "768", "metadata must be restored from the index");
+    }
+
+    /// With vectors kept at the index dimension, the drift sweep must
+    /// compare against that dimension: comparing to the requested one
+    /// would wipe the kept vectors through the back door.
+    #[test]
+    fn test_sweep_uses_the_index_dimension_when_vectors_are_kept() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_dims(&conn, 768).unwrap();
+        insert_raw_memory_with_blob_dim(&conn, "ok-768", 768);
+        insert_raw_memory_with_blob_dim(&conn, "drift-384", 384);
+
+        init_db_with_dims(&conn, 384).unwrap();
+
+        assert_eq!(embedding_byte_len(&conn, "ok-768"), Some(768 * 4));
+        assert_eq!(
+            embedding_byte_len(&conn, "drift-384"),
             None,
-            "switching dims must NULL out blobs of the old dim (issue #200)"
+            "a blob that cannot enter the index is still cleared"
         );
     }
 
@@ -793,19 +1372,24 @@ mod tests {
         );
     }
 
-    /// Issue #200: dim-change migration must be atomic. After it returns Ok,
-    /// the metadata, the vec_memories table dim, and the embedding column
-    /// state must all agree.
+    /// With no vector to lose, a dimension change recreates the index at
+    /// the requested dimension, and metadata and index agree afterwards
+    /// (issue #200: the swap is one transaction).
     #[test]
-    fn test_dim_change_is_consistent() {
+    fn test_dim_change_without_vectors_recreates_the_index() {
         ensure_vec_init();
         let conn = Connection::open_in_memory().unwrap();
         init_db_with_dims(&conn, 768).unwrap();
-        insert_raw_memory_with_blob_dim(&conn, "before", 768);
+        // A memory without embedding does not pin the dimension.
+        conn.execute(
+            "INSERT INTO memories (id, created_at, last_accessed, topic, summary, importance, source_type)
+             VALUES ('no-vec', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 't', 's', 'medium', 'manual')",
+            [],
+        )
+        .unwrap();
 
         init_db_with_dims(&conn, 384).unwrap();
 
-        // Metadata reflects the new dim.
         let stored: String = conn
             .query_row(
                 "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
@@ -814,27 +1398,254 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored, "384");
+        assert_eq!(vec_table_dims(&conn), Some(384));
+        assert!(schema_is_current(&conn, 384));
+    }
 
-        // vec_memories was recreated.
-        let vec_exists: bool = conn
+    /// An empty index that a recorded model claims is the state right after
+    /// `icm embed --migrate` reset it. A process opening at another
+    /// dimension must not recreate it under the migration.
+    #[test]
+    fn empty_index_with_a_recorded_model_is_not_recreated() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_dims(&conn, 128).unwrap();
+        conn.execute(
+            "INSERT INTO icm_metadata (key, value) VALUES (?1, 'new/model')",
+            [icm_core::embedding_policy::META_EMBEDDING_MODEL],
+        )
+        .unwrap();
+
+        init_db_with_dims(&conn, 64).unwrap();
+
+        assert_eq!(
+            vec_table_dims(&conn),
+            Some(128),
+            "index left to the migration"
+        );
+        assert!(schema_is_current(&conn, 64), "nothing left to migrate");
+    }
+
+    /// A stamp from a newer binary is left alone: writing the older one
+    /// back would make two versions re-migrate on every alternate open.
+    #[test]
+    fn newer_schema_version_is_not_downgraded() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let newer = SCHEMA_VERSION + 1;
+        conn.execute_batch(&format!("PRAGMA user_version = {newer};"))
+            .unwrap();
+
+        init_db(&conn).unwrap();
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, newer);
+    }
+
+    /// A legacy database whose index matches the requested dimension but
+    /// whose `embedding_dims` row is missing must get the row back, or it
+    /// never qualifies for the lock-free open.
+    #[test]
+    fn missing_dims_metadata_is_repaired_at_the_same_dimension() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_dims(&conn, 768).unwrap();
+        conn.execute_batch(
+            "DELETE FROM icm_metadata WHERE key = 'embedding_dims';
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+        assert!(!schema_is_current(&conn, 768));
+
+        init_db_with_dims(&conn, 768).unwrap();
+
+        let stored: String = conn
             .query_row(
-                "SELECT COUNT(*) > 0 FROM sqlite_master \
-                 WHERE type='table' AND name='vec_memories'",
+                "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(vec_exists);
+        assert_eq!(stored, "768");
+        assert!(
+            schema_is_current(&conn, 768),
+            "open must be lock-free again"
+        );
+    }
 
-        // No row carries a stale blob.
-        let stale_count: i64 = conn
+    /// Same repair for a stale row: the index, not the metadata, says
+    /// which dimension the database is at.
+    #[test]
+    fn stale_dims_metadata_is_repaired_from_the_index() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_dims(&conn, 768).unwrap();
+        conn.execute_batch("UPDATE icm_metadata SET value = '1024' WHERE key = 'embedding_dims';")
+            .unwrap();
+
+        init_db_with_dims(&conn, 768).unwrap();
+
+        let stored: String = conn
             .query_row(
-                "SELECT COUNT(*) FROM memories \
-                 WHERE embedding IS NOT NULL AND length(embedding) != 1536",
+                "SELECT value FROM icm_metadata WHERE key = 'embedding_dims'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(stale_count, 0);
+        assert_eq!(stored, "768");
+        assert_eq!(vec_table_dims(&conn), Some(768));
+    }
+
+    /// Names and SQL of the schema objects ICM itself declares, hashed.
+    /// Shadow tables of the FTS5 / vec0 virtual tables are left out: their
+    /// shape belongs to the extension, not to this file.
+    fn schema_fingerprint(conn: &Connection) -> String {
+        use sha2::{Digest, Sha256};
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_master \
+                 WHERE sql IS NOT NULL \
+                   AND name NOT LIKE 'sqlite_%' \
+                   AND name NOT LIKE '%\\_fts\\_%' ESCAPE '\\' \
+                   AND name NOT LIKE 'vec\\_memories\\_%' ESCAPE '\\' \
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        let mut hasher = Sha256::new();
+        for row in rows {
+            let (kind, name, sql) = row.unwrap();
+            // Whitespace-insensitive: reformatting a statement is not a
+            // schema change.
+            let sql: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            hasher.update(format!("{kind}|{name}|{sql}\n"));
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Guards the fast path of `init_db_with_dims`: a database stamped
+    /// with `SCHEMA_VERSION` skips the migrations, so changing the schema
+    /// without bumping the version would leave every existing database on
+    /// the old shape. When this fails: bump `SCHEMA_VERSION`, then update
+    /// the pair below.
+    #[test]
+    fn schema_fingerprint_is_paired_with_schema_version() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let expected = (
+            1,
+            "284f33e4efbe6dff1db12896084e1ce81813059ed3378449cc9f2c9d3a5b1b8c",
+        );
+        assert_eq!(
+            (SCHEMA_VERSION, schema_fingerprint(&conn).as_str()),
+            expected,
+            "schema objects changed: bump SCHEMA_VERSION and update this pair"
+        );
+    }
+
+    #[test]
+    fn init_stamps_the_schema_version() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
+        // Another dimension, or an unstamped database, is never "current".
+        assert!(!schema_is_current(&conn, 64));
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+        assert!(!schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
+    }
+
+    /// A database stamped by an older schema version still gets the
+    /// migrations: here the scoped FTS trigger is replaced by the old
+    /// broad one and the stamp rolled back, as a pre-migration database
+    /// would look.
+    #[test]
+    fn stale_schema_version_reruns_the_migrations() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER memories_au;
+             CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN
+                 INSERT INTO memories_fts(memories_fts, rowid, id, topic, summary, keywords)
+                 VALUES('delete', old.rowid, old.id, old.topic, old.summary, old.keywords);
+                 INSERT INTO memories_fts(rowid, id, topic, summary, keywords)
+                 VALUES (new.rowid, new.id, new.topic, new.summary, new.keywords);
+             END;
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+
+        init_db(&conn).unwrap();
+
+        let trigger_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_au'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(trigger_sql.contains("UPDATE OF"), "migration must re-run");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// The reported failure: with several agent sessions on one database,
+    /// opening it — even only to read — failed with "database is locked"
+    /// whenever another process held the write lock, because every open
+    /// re-ran the migrations. An up-to-date database must open while a
+    /// writer is mid-transaction.
+    #[test]
+    fn up_to_date_db_opens_while_another_connection_holds_the_write_lock() {
+        ensure_vec_init();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let dims = icm_core::DEFAULT_EMBEDDING_DIMS;
+        drop(crate::store::SqliteStore::with_dims(&path, dims).unwrap());
+
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO icm_metadata (key, value) VALUES ('held', 'by-writer');",
+            )
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let opened = crate::store::SqliteStore::with_dims(&path, dims);
+        let elapsed = started.elapsed();
+
+        writer.execute_batch("ROLLBACK;").unwrap();
+        assert!(
+            opened.is_ok(),
+            "open must not need the write lock: {:?}",
+            opened.err().map(|e| e.to_string())
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "open waited {elapsed:?} behind a writer"
+        );
     }
 }

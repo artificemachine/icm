@@ -1,6 +1,6 @@
 # ICM Integrations
 
-ICM integrates with **16 AI tools** across 4 integration modes: MCP server, CLI instructions, skills/rules, and hooks.
+ICM integrates with **17 AI tools** across 4 integration modes: MCP server, CLI instructions, skills/rules, and hooks.
 
 ## Quick Setup
 
@@ -37,8 +37,8 @@ icm init --mode all
 |------|-------|-------------|
 | `icm hook pre` | PreToolUse | Auto-allow `icm` commands |
 | `icm hook post` | PostToolUse | Extract facts every 15 calls |
-| `icm hook compact` | PreCompact | Extract before context compression |
-| `icm hook prompt` | UserPromptSubmit | Inject recalled context |
+| `icm hook compact` | PreCompact | Extract before context compression; with `[extraction.conversation] enabled`, queue the conversation for LLM extraction |
+| `icm hook prompt` | UserPromptSubmit | Inject recalled context; with `[extraction] each_prompt`, run the keyword pass over the agent's last turn in the background; with `[extraction.conversation] in_session`, queue full conversation excerpts for LLM extraction |
 
 **Skills:** `/recall`, `/remember` slash commands.
 
@@ -197,18 +197,59 @@ icm init --mode cli     # Injects into ~/.gemini/GEMINI.md
 
 ```bash
 icm init --mode mcp     # MCP server config
-icm init --mode hook    # Installs JS plugin with hooks
+icm init --mode hook    # Installs the TS plugin for your OpenCode version
 ```
 
 **MCP Config:** `~/.config/opencode/opencode.json` → `mcp.icm`
 
-**Plugin:** `~/.config/opencode/plugins/icm.js`
+**Plugin:** `~/.config/opencode/plugins/icm.ts`. OpenCode 2 does not run V1 plugins: `icm init` reads `opencode --version` and installs the V2 plugin (`plugins/opencode-icm-v2.ts`, `@opencode/plugin`) for OpenCode 2 and later, the V1 one (`plugins/opencode-icm.ts`) otherwise, and replaces ICM's own plugin when it is the other version's. After upgrading OpenCode to 2, run `icm init --mode hook` again.
 
-| Event | What it does |
-|-------|-------------|
-| `tool.execute.after` | Extract facts from tool output |
-| `experimental.session.compacting` | Extract before context compression |
-| `session.created` | Recall context at session start |
+| V1 hook | V2 hook | What it does |
+|---------|---------|-------------|
+| `tool.execute.after` | `ctx.tool.hook("execute.after")` | Queue tool output (and failed calls' errors) for extraction |
+| `experimental.session.compacting` | `ctx.session.hook("compaction")` | Queue the assistant's last messages before compaction |
+| `experimental.chat.system.transform` | `ctx.session.hook("context")` | Inject the wake-up pack and the project's memories (V2: on every model request, computed once per session) |
+
+---
+
+#### Mistral Vibe
+
+```bash
+icm init --mode mcp     # TOML config ([[mcp_servers]] array)
+icm init --mode cli     # Injects into ~/.vibe/AGENTS.md
+icm init --mode skill   # Installs /icm-recall, /icm-remember,
+                        # /icm-remember-session skills
+icm init --mode hook    # pre_tool + post_tool hooks
+```
+
+**Config:** `~/.vibe/config.toml` (or `$VIBE_HOME/config.toml`)
+
+```toml
+[[mcp_servers]]
+name = "icm"
+transport = "stdio"
+command = "/path/to/icm"
+args = ["serve"]
+```
+
+**Instructions:** `~/.vibe/AGENTS.md` — loaded into every Vibe session's
+system prompt at startup.
+
+**Skills:** `~/.vibe/skills/icm-{recall,remember,remember-session}/SKILL.md`
+(`user-invocable: true`, so they surface as `/icm-*` slash commands).
+
+**Hooks:** `~/.vibe/hooks.toml` (TOML, `[[hooks]]` array of tables):
+
+| Hook | Event | What it does |
+|------|-------|-------------|
+| `icm hook pre` | `pre_tool` (matcher `bash`) | Auto-allow `icm` commands |
+| `icm hook post` | `post_tool` (all tools) | Extract facts from tool output |
+
+Vibe's hook system only offers `pre_tool`, `post_tool` and `post_agent`
+lifecycle events — there is no SessionStart / UserPromptSubmit /
+PreCompact equivalent, so no wake-up pack or prompt-recall hook exists
+for Vibe. Recall at session start is covered by the `~/.vibe/AGENTS.md`
+instructions from `cli` mode instead.
 
 ---
 
@@ -251,10 +292,10 @@ icm init --mode mcp
 
 | Mode | What it does | Tools |
 |------|-------------|-------|
-| `mcp` | Configures MCP server in each tool's config | All 14 tools |
-| `cli` | Injects ICM instructions into instruction files | Claude Code, Codex, Gemini, Copilot, Windsurf |
-| `skill` | Creates slash commands and rule files | Claude Code, Cursor, Roo Code, Amp |
-| `hook` | Installs hooks/plugins for automatic extraction | Claude Code (5 hooks), Gemini CLI (5 hooks), Codex CLI (3 hooks; PostToolUse opt-in, #288), Copilot CLI (4 hooks), OpenCode (TS plugin) |
+| `mcp` | Configures MCP server in each tool's config | All 15 tools |
+| `cli` | Injects ICM instructions into instruction files | Claude Code, Codex, Gemini, Copilot, Windsurf, Mistral Vibe |
+| `skill` | Creates slash commands and rule files | Claude Code, Cursor, Roo Code, Amp, Mistral Vibe |
+| `hook` | Installs hooks/plugins for automatic extraction | Claude Code (5 hooks), Gemini CLI (5 hooks), Codex CLI (3 hooks; PostToolUse opt-in, #288), Copilot CLI (4 hooks), OpenCode (TS plugin), Mistral Vibe (2 hooks) |
 
 ## Manual Setup
 
