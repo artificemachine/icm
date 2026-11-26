@@ -133,7 +133,10 @@ pub struct EmbeddingsConfig {
 impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // Fork policy: off by default, because enabling it downloads a
+            // model on first use. Upstream ships `true`; carry this on every
+            // sync.
+            enabled: false,
             // Single source of truth: `icm_core::fastembed_embedder`'s
             // `DEFAULT_MODEL`. This used to be a separately hardcoded
             // string here — the two drifted (this one kept pointing at
@@ -542,10 +545,11 @@ impl Default for ExtractionConfig {
             // isolated (`--setting-sources "" --strict-mcp-config`), carries
             // `ICM_WORKER=1` so any hook it fires no-ops, and the worker
             // holds a `flock` singleton.
-            summarizer: SummarizerConfig {
-                provider: "auto".into(),
-                ..SummarizerConfig::default()
-            },
+            //
+            // Fork policy: `none`, because `auto` hands captured content to
+            // whichever agent CLI is installed. Upstream ships `auto`; carry
+            // this on every sync.
+            summarizer: SummarizerConfig::default(),
         }
     }
 }
@@ -728,6 +732,34 @@ pub fn show_config_path() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fork policy (PLAN-icm-security-hardening, Iteration 7): a config with
+    /// no file sends nothing out. Embeddings would download a model, the
+    /// extraction summarizer `auto` would hand content to the agent's CLI,
+    /// and cloud sync would upload memories.
+    #[test]
+    fn default_config_has_no_outbound_path() {
+        let defaults = Config::default();
+        assert!(
+            !defaults.embeddings.enabled,
+            "embeddings must be off by default"
+        );
+        assert_eq!(defaults.extraction.summarizer.provider, "none");
+        assert!(!defaults.cloud.enabled, "cloud sync must be off by default");
+    }
+
+    #[test]
+    fn explicit_opt_in_is_honoured() {
+        let config: Config = toml::from_str(
+            "[embeddings]\nenabled = true\n\
+             [extraction.summarizer]\nprovider = \"auto\"\n\
+             [cloud]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(config.embeddings.enabled);
+        assert_eq!(config.extraction.summarizer.provider, "auto");
+        assert!(config.cloud.enabled);
+    }
 
     #[test]
     fn init_overrides_create_missing_config() {
@@ -917,7 +949,7 @@ model = "qwen3:8b"
         // defaults to a provider that spends an API key.
         let defaults = Config::default();
         assert_eq!(defaults.consolidate.summarizer.provider, "none");
-        assert_eq!(defaults.extraction.summarizer.provider, "auto");
+        assert_eq!(defaults.extraction.summarizer.provider, "none");
         for s in [
             &defaults.consolidate.summarizer,
             &defaults.extraction.summarizer,
