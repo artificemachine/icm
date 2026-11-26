@@ -165,9 +165,15 @@ impl TranscriptStore for SqliteStore {
         // just smaller since they're auxiliary, not the main payload.
         const MAX_TOOL_NAME_BYTES: usize = 512;
 
-        let content = truncate_at_char_boundary(content, MAX_MESSAGE_BYTES);
+        // Fork policy (PLAN-icm-security-hardening): redact before truncating,
+        // so a secret cut in half at the cap cannot escape the patterns.
+        let content = icm_core::redact::redact_secrets(content);
+        let metadata = metadata.map(icm_core::redact::redact_secrets);
+        let content = truncate_at_char_boundary(&content, MAX_MESSAGE_BYTES);
         let tool_name = tool_name.map(|s| truncate_at_char_boundary(s, MAX_TOOL_NAME_BYTES));
-        let metadata = metadata.map(|s| truncate_at_char_boundary(s, MAX_METADATA_BYTES));
+        let metadata = metadata
+            .as_deref()
+            .map(|s| truncate_at_char_boundary(s, MAX_METADATA_BYTES));
 
         let msg = Message::new(
             session_id.to_string(),

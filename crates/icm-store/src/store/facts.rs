@@ -51,6 +51,11 @@ impl SqliteStore {
         value: &str,
         source: &str,
     ) -> IcmResult<String> {
+        // Fork policy (PLAN-icm-security-hardening): a fact value is free
+        // text and may hold a secret; redact it before any comparison or
+        // write, so re-asserting the raw value is a no-op on the redacted row.
+        let value = icm_core::redact::redact_secrets(value);
+        let value: &str = &value;
         let conn = &self.conn;
         // Active row lookup
         let existing: Option<(String, String)> = conn

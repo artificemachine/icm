@@ -58,3 +58,38 @@ fn fts_cannot_find_the_secret() {
     let markers = store.search_fts("redacted", 10).unwrap();
     assert_eq!(markers.len(), 1, "the redaction marker is not indexed");
 }
+
+#[test]
+fn recorded_message_is_redacted() {
+    let store = test_store();
+    let sid = store.create_session("test-agent", None, None).unwrap();
+    let password = "q".repeat(12);
+    let content = format!("login with password={password} now");
+    let metadata = format!("{{\"auth\": \"{}\"}}", fake_github_token());
+    store
+        .record_message(&sid, Role::User, &content, None, None, Some(&metadata))
+        .unwrap();
+
+    let msgs = store.list_session_messages(&sid, 10, 0).unwrap();
+    assert_eq!(
+        msgs[0].content,
+        "login with password=[redacted:assignment] now"
+    );
+    let saved_metadata = &msgs[0].metadata;
+    assert!(
+        !saved_metadata.contains(&fake_github_token()),
+        "metadata kept the token: {saved_metadata}"
+    );
+}
+
+#[test]
+fn fact_value_is_redacted() {
+    let store = test_store();
+    let key = format!("sk-{}", "k".repeat(40));
+    store
+        .set_fact("project:demo", "api.key", &key, "cli")
+        .unwrap();
+
+    let fact = store.get_fact("project:demo", "api.key").unwrap().unwrap();
+    assert_eq!(fact.value, "[redacted:openai-key]");
+}
