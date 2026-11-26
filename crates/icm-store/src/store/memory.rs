@@ -76,6 +76,12 @@ impl MemoryStore for SqliteStore {
     }
 
     fn update(&self, memory: &Memory) -> IcmResult<()> {
+        // Same redaction as `store()` (through `validate_and_normalize`), so
+        // an update cannot write back a secret the store path would remove.
+        let mut redacted = memory.clone();
+        redact_memory_text(&mut redacted);
+        let memory = &redacted;
+
         // Same constraints as `store()` — without this, oversized or
         // NUL-carrying payloads could bypass validation by storing small
         // then updating big (audit finding).

@@ -251,8 +251,36 @@ pub(crate) const MAX_TOPIC_BYTES: usize = 256;
 ///   `MAX_SUMMARY_BYTES` — see the constant docs for rationale.
 pub(crate) fn validate_and_normalize(mut memory: Memory) -> IcmResult<Memory> {
     memory.topic = memory.topic.trim().to_string();
+    redact_memory_text(&mut memory);
     validate_fields(&memory.topic, &memory.summary)?;
     Ok(memory)
+}
+
+/// Replace secrets in a memory's free text (summary, raw excerpt, keywords)
+/// before it is written (fork policy, PLAN-icm-security-hardening). The
+/// topic is left alone: it is a namespace, never free text. The embedding,
+/// when the caller computed one, was made from the unredacted text.
+pub(crate) fn redact_memory_text(memory: &mut Memory) {
+    use icm_core::redact::redact_secrets;
+    use std::borrow::Cow;
+    if let Cow::Owned(text) = redact_secrets(&memory.summary) {
+        memory.summary = text;
+    }
+    let excerpt = memory
+        .raw_excerpt
+        .as_deref()
+        .and_then(|text| match redact_secrets(text) {
+            Cow::Owned(redacted) => Some(redacted),
+            Cow::Borrowed(_) => None,
+        });
+    if excerpt.is_some() {
+        memory.raw_excerpt = excerpt;
+    }
+    for keyword in memory.keywords.iter_mut() {
+        if let Cow::Owned(text) = redact_secrets(keyword) {
+            *keyword = text;
+        }
+    }
 }
 
 /// The borrowed core of [`validate_and_normalize`], shared with `update()`

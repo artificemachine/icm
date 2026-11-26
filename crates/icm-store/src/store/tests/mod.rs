@@ -66,6 +66,7 @@ mod memoir;
 mod memory;
 mod perf;
 mod permissions;
+mod redaction;
 mod search;
 mod transcript;
 mod validation;
