@@ -157,9 +157,11 @@ impl SqliteStore {
     pub fn with_dims(path: &Path, embedding_dims: usize) -> IcmResult<Self> {
         ensure_sqlite_vec();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+            create_private_dir_all(parent)
                 .map_err(|e| IcmError::Database(format!("cannot create db directory: {e}")))?;
         }
+        precreate_private_file(path)
+            .map_err(|e| IcmError::Database(format!("cannot create database: {e}")))?;
         let conn = Connection::open(path)
             .map_err(|e| IcmError::Database(format!("cannot open database: {e}")))?;
         // Schema/PRAGMA setup races with other processes opening the same
@@ -227,6 +229,17 @@ impl SqliteStore {
         }
         conn.execute_batch("PRAGMA busy_timeout=30000;")
             .map_err(db_err)?;
+
+        // The DB holds every memory and transcript: repair a looser mode on
+        // an existing file, and cover the WAL sidecars SQLite has opened.
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            if file.is_file() {
+                restrict_permissions(&file);
+            }
+        }
 
         Ok(Self {
             conn,
@@ -435,6 +448,65 @@ impl SqliteStore {
         Ok(memory.id.clone())
     }
 }
+
+// === Private file modes ===
+//
+// The database, its WAL sidecars and its backups carry every memory and
+// transcript, so they are owner-only. Directories the store creates are
+// 0700; an existing parent is left alone, because a custom DB path may sit
+// in a shared directory.
+
+/// Create `dir` and any missing ancestors; on Unix the created ones are 0700.
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Create `path` as an empty owner-only file if it does not exist yet, so
+/// SQLite never creates it with the umask mode. SQLite gives its `-wal`,
+/// `-shm` and `-journal` files the mode of the database file.
+pub(crate) fn precreate_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Set `path` to mode 0600 on Unix. Non-fatal: a filesystem without Unix
+/// modes (FAT32, some network shares) must not block opening the store or
+/// finishing a backup, so a failure is logged as a warning.
+pub(crate) fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                "could not restrict permissions to 0o600: {e}"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 // Test helpers (visible to other modules in crate for test use)
 
 #[cfg(test)]

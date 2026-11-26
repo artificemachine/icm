@@ -54,6 +54,11 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| IcmError::Database(format!("creating backup dir: {e}")))?;
         }
+        // A backup contains the full memory database and must not be
+        // readable by others. Create the destination 0600 before SQLite
+        // opens it, so it never exists with the umask mode.
+        super::precreate_private_file(dst)
+            .map_err(|e| IcmError::Database(format!("creating backup file: {e}")))?;
         // `Connection::backup` is gated behind the `backup` rusqlite feature.
         // It calls sqlite3_backup_init/step/finish and handles the "source
         // page was dirtied during backup" retry loop internally, so a
@@ -62,21 +67,10 @@ impl SqliteStore {
             .backup(rusqlite::MAIN_DB, dst, None)
             .map_err(|e| IcmError::Database(format!("sqlite online backup failed: {e}")))?;
 
-        // POW-1: Restrict permissions on the backup file. A backup contains
-        // the full memory database (potentially including API keys, client
-        // data) and must not be world-readable. Mirrors the 0o600 mode used
-        // for credentials in cloud.rs. Non-fatal — warn rather than aborting
-        // a successful backup over a permission failure (e.g. FAT32 / NFS).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600)) {
-                tracing::warn!(
-                    path = %dst.display(),
-                    "backup_to: could not restrict permissions to 0o600: {e}"
-                );
-            }
-        }
+        // POW-1: an existing destination keeps its old mode through the
+        // backup, so restrict it afterwards too. Non-fatal — warn rather than
+        // aborting a successful backup over a permission failure (FAT32/NFS).
+        super::restrict_permissions(dst);
 
         Ok(())
     }
