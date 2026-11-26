@@ -118,12 +118,16 @@ fn hook_prompt_injects_five_memories_by_default() {
 }
 
 /// A running `icm serve --http` on a free loopback port, over `db`, killed
-/// on drop.
+/// on drop. `serve --http` exists only with the `http-api` feature, so the
+/// server items and the test that needs them are compiled only then; the lean
+/// build (`--no-default-features --features tui,backend-sqlite`) skips them.
+#[cfg(feature = "http-api")]
 struct Server {
     child: std::process::Child,
     url: String,
 }
 
+#[cfg(feature = "http-api")]
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -131,6 +135,7 @@ impl Drop for Server {
     }
 }
 
+#[cfg(feature = "http-api")]
 fn serve(home: &Path, db: &str) -> Server {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -162,6 +167,7 @@ fn serve(home: &Path, db: &str) -> Server {
 
 /// With `server_url` set, the memories come from the running server, up to
 /// `server_limit`, not from the hook's own recall (`limit`).
+#[cfg(feature = "http-api")]
 #[test]
 fn hook_prompt_recalls_through_a_running_server() {
     let tmp = tempfile::tempdir().unwrap();
