@@ -2268,6 +2268,7 @@ dependencies = [
  "gix",
  "hf-hub",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

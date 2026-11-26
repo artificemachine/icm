@@ -34,6 +34,9 @@ toml = "1"
 
 # Error handling
 thiserror = "2"
+# Secret redaction before storage (fork, PLAN-icm-security-hardening Iteration 4);
+# already a locked transitive dependency of the default build.
+regex = "1"
 anyhow = "1"
 
 # Utils

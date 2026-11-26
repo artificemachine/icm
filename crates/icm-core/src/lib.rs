@@ -30,6 +30,7 @@ pub mod memoir;
 pub mod memoir_store;
 pub mod memory;
 pub mod project;
+pub mod redact;
 pub mod store;
 pub mod temporal;
 pub mod transcript;
